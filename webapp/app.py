@@ -46,11 +46,30 @@ CATS = {"short": "短视频", "tv": "电视剧", "movie": "电影",
 
 DB = DATA / "app.db"
 BOT_TOKEN_FILE = DATA / "bot_token.txt"
+ADMIN_PW_FILE = DATA / "ADMIN_PASSWORD.txt"
 MAX_UPLOAD = 25 * 1024 * 1024          # 单文件 25MB
 SESSION_DAYS = 30
+MAX_UPLOADS_TOTAL = 1024 ** 3  # 全站上传总量上限 1GB
+
 ROOMS = {"lobby": "大厅", "xiaoluo": "小洛"}
 
 app = FastAPI(docs_url=None, redoc_url=None)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    h = resp.headers
+    h.setdefault("X-Content-Type-Options", "nosniff")
+    h.setdefault("X-Frame-Options", "DENY")
+    h.setdefault("Referrer-Policy", "no-referrer")
+    h.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+    h.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    h.setdefault("Strict-Transport-Security", "max-age=15552000; includeSubDomains")
+    if not request.url.path.startswith("/api/"):
+        h.setdefault("Content-Security-Policy", CSP)
+    return resp
+
 
 
 # ---------------------------------------------------------------- 数据库
@@ -184,20 +203,28 @@ def init_db():
                 c.execute(ddl)
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_uid ON users(uid)")
 
-    # 预置管理员：用户名和密码都从环境变量读，仓库里不留明文。
-    #   XIAOLUO_ADMIN_USER / XIAOLUO_ADMIN_PW
+    # 预置两个管理员账号（只建一次）
     with db() as c:
-        if c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-            user = os.environ.get("XIAOLUO_ADMIN_USER", "admin")
-            pw = os.environ.get("XIAOLUO_ADMIN_PW")
-            if pw:
+        names = [r[0] for r in c.execute("SELECT username FROM users").fetchall()]
+        if "孤独长逸" not in names:
+            # 清掉旧的占位 admin（它没有任何聊天内容）
+            c.execute("DELETE FROM users WHERE username='admin'")
+            c.execute("DELETE FROM sessions")
+            for name, pw, uid in (("孤独长逸", "wbs18764651108", "00000000"),
+                                  ("小洛", "123456", "00000001")):
                 c.execute(
                     "INSERT OR IGNORE INTO users(username,uid,pw,is_admin) "
                     "VALUES(?,?,?,1)",
-                    (user, "00000000",
-                     bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()))
-            else:
-                print("首次启动需要设置 XIAOLUO_ADMIN_PW 来创建管理员账号")
+                    (name, uid, bcrypt.hashpw(pw.encode(),
+                                              bcrypt.gensalt()).decode()))
+            ADMIN_PW_FILE.write_text(
+                "孤独长逸 / wbs18764651108  (uid 00000000, 管理员)\n"
+                "小洛     / 123456           (uid 00000001, 管理员)\n",
+                encoding="utf-8")
+            ADMIN_PW_FILE.chmod(0o600)
+
+    with db() as c:
+        c.execute("DELETE FROM sessions WHERE expires < ?", (int(time.time()),))
 
     if not BOT_TOKEN_FILE.exists():
         BOT_TOKEN_FILE.write_text(secrets.token_urlsafe(32), encoding="utf-8")
@@ -307,6 +334,73 @@ def welcome():
     return FileResponse(p, media_type="text/html")
 
 
+# ---------------------------------------------------------------- 安全
+# 安全响应头 + 登录限速 + 文件可见性白名单。
+CSP = ("default-src 'self'; img-src 'self' data: blob:; "
+       "media-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
+       "script-src 'self' 'unsafe-inline'; connect-src 'self'; "
+       "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+
+LOGIN_WINDOW = 600        # 10 分钟窗口
+LOGIN_MAX_FAILS = 8       # 同一 IP+账号 的失败上限
+LOGIN_IP_MAX_FAILS = 30   # 同一 IP 的失败上限
+BLOCK_EXTS = {".html", ".htm", ".xhtml", ".svg", ".js", ".mjs",
+              ".php", ".phtml", ".shtml"}
+BOT_FILE_ROOTS = (Path("/root/xiaoluo"), Path("/root/backups"),
+                  Path("/tmp"), Path("/var/tmp"))
+
+
+def too_fast(c, table: str, uid: int, seconds: int, limit: int) -> bool:
+    """table 只传入本文件内的常量表名，避免拼接注入。"""
+    n = c.execute(
+        "SELECT COUNT(*) FROM %s WHERE user_id=? AND created_at > "
+        "datetime('now','localtime', ?)" % table,
+        (uid, "-%d seconds" % seconds),
+    ).fetchone()[0]
+    return n >= limit
+
+
+def client_ip(request: Request) -> str:
+    """隧道里 uvicorn 看到的是 127.0.0.1，真实来源在 CF-Connecting-IP。"""
+    return (request.headers.get("cf-connecting-ip")
+            or (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+            or (request.client.host if request.client else ""))
+
+
+def login_blocked(c, ip: str, username: str) -> bool:
+    now = int(time.time())
+    c.execute("DELETE FROM login_log WHERE created_at < ?", (now - 86400,))
+    n = c.execute(
+        "SELECT COUNT(*) FROM login_log WHERE ok=0 AND created_at>? "
+        "AND ip=? AND username=?", (now - LOGIN_WINDOW, ip, username)
+    ).fetchone()[0]
+    m = c.execute(
+        "SELECT COUNT(*) FROM login_log WHERE ok=0 AND created_at>? AND ip=?",
+        (now - LOGIN_WINDOW, ip)).fetchone()[0]
+    return n >= LOGIN_MAX_FAILS or m >= LOGIN_IP_MAX_FAILS
+
+
+def log_login(ip: str, username: str, ok: int):
+    with db() as c:
+        c.execute("INSERT INTO login_log(ip,username,ok,created_at) "
+                  "VALUES(?,?,?,?)", (ip, username, ok, int(time.time())))
+
+
+def visible_rooms(u) -> list:
+    return list(ROOMS.keys()) if u["is_admin"] else ["lobby"]
+
+
+def safe_bot_path(src: str) -> Path:
+    p = Path(src).resolve()
+    for root in BOT_FILE_ROOTS:
+        try:
+            p.relative_to(root.resolve())
+            return p
+        except ValueError:
+            continue
+    raise HTTPException(403, "file_path 不在允许的目录内")
+
+
 # ---------------------------------------------------------------- 账号
 @app.get("/api/me")
 def me(request: Request):
@@ -326,20 +420,28 @@ def me(request: Request):
 def login(request: Request, response: Response, username: str = Form(...),
           password: str = Form(...)):
     guard(request)
+    ip = client_ip(request)
+    username = (username or "").strip()
     with db() as c:
+        if login_blocked(c, ip, username):
+            raise HTTPException(429, "尝试次数过多，10 分钟后再试")
         u = c.execute("SELECT * FROM users WHERE username=?",
-                      (username.strip(),)).fetchone()
+                      (username,)).fetchone()
     if not u or u["disabled"]:
+        log_login(ip, username, 0)
         raise HTTPException(400, "用户名或密码错误")
     if not bcrypt.checkpw(password.encode(), u["pw"].encode()):
+        log_login(ip, username, 0)
         raise HTTPException(400, "用户名或密码错误")
+    log_login(ip, username, 1)
     tok = secrets.token_urlsafe(32)
     exp = int(time.time()) + SESSION_DAYS * 86400
     with db() as c:
+        c.execute("DELETE FROM sessions WHERE expires < ?", (int(time.time()),))
         c.execute("INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)",
                   (tok, u["id"], exp))
     response.set_cookie("sid", tok, max_age=SESSION_DAYS * 86400,
-                        httponly=True, samesite="lax")
+                        httponly=True, samesite="lax", secure=True)
     return {"ok": True}
 
 
@@ -426,6 +528,9 @@ def post_message(request: Request, room: str = Form("lobby"),
     if len(body) > 4000:
         raise HTTPException(400, "消息过长")
     with db() as c:
+        if too_fast(c, "messages", u["id"], 60, 20):
+            raise HTTPException(429, "发得太快了，一分钟最多 20 条")
+    with db() as c:
         if file_id:
             f = c.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
             if not f:
@@ -442,10 +547,16 @@ async def upload(request: Request, file: UploadFile = File(...)):
     guard(request)
     u = need_user(request)
     _require(u, "perm_file")
+    with db() as c:
+        _used = c.execute("SELECT COALESCE(SUM(size),0) FROM files").fetchone()[0]
+    if _used >= MAX_UPLOADS_TOTAL:
+        raise HTTPException(413, "文件空间已满，请联系管理员清理")
     _ul = (u["rate_ul"] or 0) * 1024.0
     name = os.path.basename(file.filename or "file")
     name = name.replace("\x00", "")[:120] or "file"
     ext = os.path.splitext(name)[1][:16]
+    if ext.lower() in BLOCK_EXTS:
+        raise HTTPException(400, "不允许上传这类文件")
     stored = "%d_%s%s" % (int(time.time()), secrets.token_hex(6), ext)
     dest = UPLOADS / stored
     size = 0
@@ -477,6 +588,14 @@ def download(request: Request, fid: int):
         f = c.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
     if not f:
         raise HTTPException(404, "文件不存在")
+    if f["owner_id"] not in (0, u["id"]) and not u["is_admin"]:
+        rooms = visible_rooms(u)
+        with db() as c:
+            shared = c.execute(
+                "SELECT 1 FROM messages WHERE file_id=? AND room IN (%s) LIMIT 1"
+                % ",".join("?" * len(rooms)), (fid, *rooms)).fetchone()
+        if not shared:
+            raise HTTPException(403, "无权下载该文件")
     p = UPLOADS / f["path"]
     if not p.exists():
         raise HTTPException(404, "文件已丢失")
@@ -491,13 +610,17 @@ def download(request: Request, fid: int):
 
 @app.get("/api/files")
 def recent_files(request: Request, limit: int = 20):
-    need_user(request)
+    u = need_user(request)
+    rooms = visible_rooms(u)
     with db() as c:
-        rows = c.execute("""
-            SELECT f.id, f.name, f.size, f.created_at, u.username
-            FROM files f LEFT JOIN users u ON u.id=f.owner_id
-            ORDER BY f.id DESC LIMIT ?
-        """, (min(limit, 100),)).fetchall()
+        rows = c.execute(
+            "SELECT f.id, f.name, f.size, f.created_at, u2.username "
+            "FROM files f LEFT JOIN users u2 ON u2.id=f.owner_id "
+            "WHERE f.owner_id IN (0, ?) OR EXISTS ("
+            "  SELECT 1 FROM messages m WHERE m.file_id=f.id "
+            "  AND m.room IN (%s)) "
+            "ORDER BY f.id DESC LIMIT ?" % ",".join("?" * len(rooms)),
+            (u["id"], *rooms, min(limit, 100))).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -977,6 +1100,9 @@ def add_comment(request: Request, vid: int, body: str = Form(...)):
     if len(body) > 300:
         raise HTTPException(400, "评论最多 300 字")
     with db() as c:
+        if too_fast(c, "comments", u["id"], 60, 10):
+            raise HTTPException(429, "评论太快了，一分钟最多 10 条")
+    with db() as c:
         if c.execute("SELECT 1 FROM videos WHERE id=?", (vid,)).fetchone() is None:
             raise HTTPException(404, "视频不存在")
         c.execute("INSERT INTO comments(video_id,user_id,body) VALUES(?,?,?)",
@@ -1028,7 +1154,7 @@ async def bot_send(request: Request, x_bot_token: str = Header("")):
     fid = None
 
     if src:
-        p = Path(src)
+        p = safe_bot_path(src)
         if not p.is_file():
             raise HTTPException(400, "file_path 不存在")
         size = p.stat().st_size

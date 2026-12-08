@@ -40,6 +40,13 @@ MIGRATIONS = [
            )""",
         "CREATE INDEX IF NOT EXISTS idx_search_q ON search_log(q)",
     ]),
+    (4, "登录审计", [
+        "CREATE TABLE IF NOT EXISTS login_log("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT, username TEXT, "
+        "ok INTEGER, created_at INTEGER)",
+        "CREATE INDEX IF NOT EXISTS idx_login_ip ON login_log(ip, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_login_user ON login_log(username, created_at)",
+    ]),
 ]
 
 
