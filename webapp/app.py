@@ -352,7 +352,8 @@ def guard(request: Request):
 # ---------------------------------------------------------------- 页面
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return FileResponse(BASE / "index.html", media_type="text/html")
+    return FileResponse(BASE / "index.html", media_type="text/html",
+                        headers={"Cache-Control": "no-cache"})
 
 
 ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="24" fill="#0A84FF"/><text x="50" y="68" font-size="58" text-anchor="middle" fill="white" font-family="PingFang SC,Noto Sans CJK SC,Source Han Sans SC,sans-serif">洛</text></svg>'
