@@ -341,6 +341,11 @@ function mediaImgFail(img){
   img.style.display = 'none';         // 都不行就露出首字占位
 }
 
+document.addEventListener('error', function(e){
+  var img = e.target;
+  if(img && img.tagName === 'IMG' && img.closest && img.closest('.mposter')) mediaImgFail(img);
+}, true);
+
 function mediaCard(it){
   const d=document.createElement('div');
   d.className='mcard';
@@ -348,7 +353,7 @@ function mediaCard(it){
   const hue=mediaHue(it);
   d.innerHTML=
     '<div class="mposter" style="background:linear-gradient(155deg,hsl('+hue+' 76% 90%),hsl('+((hue+38)%360)+' 62% 80%))">'+
-      (it.poster?'<img src="'+esc(it.poster)+'" alt="" loading="lazy" data-raw="'+esc(it.posterRaw||'')+'" onerror="mediaImgFail(this)">':'')+
+      (it.poster?'<img src="'+esc(it.poster)+'" alt="" loading="lazy" data-raw="'+esc(it.posterRaw||'')+'">':'')+
       '<span class="mph">'+ph+'</span>'+
       (it.tag?'<span class="mbadge">'+esc(it.tag)+'</span>':'')+
     '</div>'+
@@ -383,7 +388,7 @@ async function openMedia(id){
     '<button class="mclose" data-a="closeMedia">✕</button>'+
     '<div class="mhead">'+
       '<div class="mposter big" style="background:linear-gradient(155deg,hsl('+mediaHue(it)+' 76% 90%),hsl('+((mediaHue(it)+38)%360)+' 62% 80%))">'+
-        (it.poster?'<img src="'+esc(it.poster)+'" alt="" data-raw="'+esc(it.posterRaw||'')+'" onerror="mediaImgFail(this)">':'')+
+        (it.poster?'<img src="'+esc(it.poster)+'" alt="" data-raw="'+esc(it.posterRaw||'')+'">':'')+
         '<span class="mph">'+esc((it.title||'?').slice(0,1))+'</span>'+
       '</div>'+
       '<div class="minfo">'+
@@ -452,6 +457,7 @@ function mplayerEl(){
       '<video id="mpv" controls playsinline webkit-playsinline></video>' +
       '<div class="mpv-bar"><span id="mpvTitle">正在解析…</span>' +
         '<span class="mpv-eps">' +
+          '<button class="mpv-btn" id="mpvSrc" data-a="toggleSrc" title="点一下切换：直连视频源 / 经服务器中转">直连</button>' +
           '<button class="mpv-btn" id="mpvPrev" data-a="playAdj" data-v="-1">上一集</button>' +
           '<button class="mpv-btn" id="mpvNext" data-a="playAdj" data-v="1">下一集</button>' +
         '</span>' +
@@ -470,6 +476,99 @@ function closePlayer(){
 }
 
 let _mpPlay = { id:'', line:0, ep:0, total:0 };
+let _mpSrc = { direct:'', proxy:'' };
+let _mpMode = localStorage.getItem('mpmode') || 'direct';
+let _mpWatch = null;
+let _mpSwitching = false;
+
+function mpLabel(){
+  const b = document.getElementById('mpvSrc');
+  if(!b) return;
+  b.textContent = (_mpMode === 'direct' ? '直连' : '中转');
+  b.style.background = (_mpMode === 'direct' ? 'rgba(255,255,255,.16)' : 'rgba(0,122,255,.85)');
+}
+
+function mpStopWatch(){ if(_mpWatch){ clearInterval(_mpWatch); _mpWatch = null; } }
+
+function mpStartWatch(){
+  mpStopWatch();
+  const v = document.getElementById('mpv');
+  const tip = document.getElementById('mpvTitle');
+  let last = -1, still = 0;
+  _mpWatch = setInterval(() => {
+    if(!v || v.paused || v.ended || v.readyState < 2){ last = -1; still = 0; return; }
+    const ahead = v.buffered.length ? (v.buffered.end(v.buffered.length-1) - v.currentTime) : 0;
+    if(Math.abs(v.currentTime - last) < 0.2) still += 1; else still = 0;
+    last = v.currentTime;
+    if(still >= 3 && ahead < 1.5){
+      if(_mpMode === 'direct' && _mpSrc.proxy && !_mpSwitching){
+        _mpSwitching = true;
+        tip.textContent = '直连卡住了，自动切中转…';
+        mountSource('proxy').catch(()=>{});
+        setTimeout(()=>{ _mpSwitching = false; }, 5000);
+      }else if(_mpMode === 'proxy'){
+        tip.textContent = '网络不稳，可以在详情页换条线路试试';
+      }
+      still = 0;
+    }
+  }, 2000);
+}
+
+async function mountSource(kind){
+  const v = document.getElementById('mpv');
+  const src = kind === 'direct' ? _mpSrc.direct : _mpSrc.proxy;
+  if(!src) return false;
+  if(_mhls){ try{ _mhls.destroy(); }catch(e){} _mhls = null; }
+  _mpMode = kind;
+  mpLabel();
+  if(v.canPlayType('application/vnd.apple.mpegurl') && !window.MediaSource){
+    v.src = src;
+    v.play().catch(()=>{});
+    mpStartWatch();
+    return true;
+  }
+  const Hls = await ensureHls();
+  _mhls = new Hls({
+    maxBufferLength: 45,
+    maxMaxBufferLength: 600,
+    backBufferLength: 30,
+    maxBufferSize: 80 * 1000 * 1000,
+    fragLoadingMaxRetry: 8,
+    fragLoadingRetryDelay: 400,
+    manifestLoadingMaxRetry: 4,
+    startFragPrefetch: true
+  });
+  _mhls.loadSource(src);
+  _mhls.attachMedia(v);
+  _mhls.on(Hls.Events.ERROR, (ev, data) => {
+    if(!data || !data.fatal) return;
+    const other = kind === 'direct' ? 'proxy' : '';
+    if(other && _mpSrc[other] && !_mpSwitching){
+      _mpSwitching = true;
+      const tip = document.getElementById('mpvTitle');
+      if(tip) tip.textContent = '直连失败，自动中转…';
+      mountSource(other).catch(()=>{});
+      setTimeout(()=>{ _mpSwitching = false; }, 5000);
+    }else{
+      const tip = document.getElementById('mpvTitle');
+      if(tip) tip.textContent = '播放出错：' + (data.details || data.type);
+    }
+  });
+  v.play().catch(()=>{});
+  mpStartWatch();
+  return true;
+}
+
+function toggleMpSrc(){
+  const next = _mpMode === 'direct' ? 'proxy' : 'direct';
+  if(!_mpSrc[next]) return;
+  _mpSwitching = true;
+  localStorage.setItem('mpmode', next);
+  const tip = document.getElementById('mpvTitle');
+  if(tip) tip.textContent = (next === 'direct' ? '已切直连' : '已切中转');
+  mountSource(next).catch(()=>{});
+  setTimeout(()=>{ _mpSwitching = false; }, 3000);
+}
 
 async function playMedia(id, line, ep){
   const box = mplayerEl();
@@ -477,6 +576,8 @@ async function playMedia(id, line, ep){
   const tip = document.getElementById('mpvTitle');
   box.classList.add('on');
   tip.textContent = '正在解析播放地址…';
+  mpStopWatch();
+  if(v){ try{ v.pause(); }catch(e){} }
   let r;
   try{
     r = await api('/api/media/play/' + encodeURIComponent(id) + '?line=' + (line|0) + '&ep=' + (ep|0));
@@ -485,38 +586,13 @@ async function playMedia(id, line, ep){
     return;
   }
   _mpPlay = { id, line:r.line|0, ep:r.ep|0, total:r.total|0 };
+  _mpSrc = { direct: r.direct || '', proxy: r.url || '' };
   tip.textContent = (r.episode ? ('第 ' + (r.ep + 1) + ' 集 · ' + r.episode) : '播放中');
-  const sources = [];
-  if(r.direct) sources.push(r.direct);   // 先直连 CDN
-  if(r.url) sources.push(r.url);         // 失败再走服务器代理
-  let idx = 0;
-
-  const mount = async (src) => {
-    if(_mhls){ try{ _mhls.destroy(); }catch(e){} _mhls = null; }
-    if(v.canPlayType('application/vnd.apple.mpegurl') && !window.MediaSource){
-      v.src = src;                       // Safari 原生 HLS
-      v.play().catch(()=>{});
-      return;
-    }
-    const Hls = await ensureHls();
-    _mhls = new Hls({ maxBufferLength: 30 });
-    _mhls.loadSource(src);
-    _mhls.attachMedia(v);
-    _mhls.on(Hls.Events.ERROR, (ev, data) => {
-      if(!data || !data.fatal) return;
-      if(idx < sources.length - 1){
-        idx += 1;
-        tip.textContent = '线路切换中…';
-        mount(sources[idx]).catch(()=>{});
-      }else{
-        tip.textContent = '播放出错：' + (data.details || data.type);
-      }
-    });
-    v.play().catch(()=>{});
-  };
-
+  let mode = _mpMode;
+  if(mode === 'direct' && !_mpSrc.direct) mode = 'proxy';
+  if(mode === 'proxy' && !_mpSrc.proxy) mode = 'direct';
   try{
-    await mount(sources[0]);
+    await mountSource(mode);
   }catch(e){
     tip.textContent = '播放器初始化失败：' + e.message;
   }
@@ -1043,6 +1119,7 @@ boot();
 
 /* ---------------- CSP：事件委托 ---------------- */
 const ACT = {
+  toggleSrc: toggleMpSrc,
   playMedia: (el) => { const [id, line, ep] = (el.dataset.v || '').split('|'); playMedia(id, +line, +ep); },
   closePlayer: () => closePlayer(),
   playAdj: (el) => playAdj(+el.dataset.v || 0),
