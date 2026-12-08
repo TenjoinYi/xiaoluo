@@ -447,6 +447,40 @@ pre.code{background:var(--surface);border:1px solid var(--line-soft);border-radi
 .mpv-btn:hover{background:rgba(255,255,255,.24)}
 .ep.mline{background:#fff}
 .ep.on{background:var(--blue);color:#fff}
+
+/* --- 站内社交：引用 / @ / 拍一拍 / 私信 --- */
+.replybar{display:flex;align-items:center;gap:10px;margin:0 24px;padding:8px 14px;
+  border-radius:14px 14px 0 0;background:rgba(120,170,255,.16);font-size:13px;color:#3c3c43}
+.replybar[hidden]{display:none}
+.replybar .rb-txt{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.replybar .rb-x{border:0;background:transparent;font-size:18px;cursor:pointer;color:#86868b;line-height:1}
+.msg .quote{border-left:3px solid rgba(0,122,255,.45);background:rgba(0,0,0,.04);
+  border-radius:8px;padding:6px 10px;margin:2px 0 6px;font-size:12.5px;color:#5c5c61;
+  overflow:hidden;text-overflow:ellipsis}
+.msg .quote b{color:#1d1d1f}
+.msg .at{color:#007aff;font-weight:600;background:rgba(0,122,255,.09);border-radius:6px;padding:0 4px}
+.msg-head .acts{margin-left:auto;display:none;gap:2px}
+.msg:hover .acts{display:flex}
+.actlink{border:0;background:transparent;color:#86868b;font-size:12px;cursor:pointer;padding:2px 6px;border-radius:6px}
+.actlink:hover{background:rgba(0,0,0,.06);color:#1d1d1f}
+.room{display:flex;align-items:center;gap:8px}
+.room .badge{margin-left:auto;min-width:18px;height:18px;border-radius:9px;background:#ff3b30;
+  color:#fff;font-size:11px;line-height:18px;text-align:center;padding:0 5px}
+.roomtag{font-size:11px;color:#9a9aa0;padding:10px 14px 2px;letter-spacing:.04em}
+.room.add{color:#007aff}
+.msg.poke{font-size:12.5px;color:#86868b;text-align:center;background:transparent}
+.mpick{position:fixed;inset:0;background:rgba(0,0,0,.32);display:flex;align-items:center;
+  justify-content:center;z-index:220}
+.mpick[hidden]{display:none}
+.mpbox{width:min(380px,86vw);background:rgba(255,255,255,.93);backdrop-filter:blur(30px);
+  border-radius:18px;padding:8px 0;box-shadow:0 24px 70px rgba(0,0,0,.25)}
+.mphead{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;
+  border-bottom:1px solid rgba(0,0,0,.06)}
+.mpx{border:0;background:transparent;font-size:18px;color:#86868b;cursor:pointer;line-height:1}
+.mplist{max-height:340px;overflow:auto;padding:6px 8px}
+.mprow{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:10px;cursor:pointer}
+.mprow:hover{background:rgba(0,0,0,.05)}
+@media (max-width:640px){ .replybar{margin:0 12px} }
 </style>
 </head>
 <body>

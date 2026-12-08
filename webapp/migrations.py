@@ -16,6 +16,15 @@ DB = Path("/root/xiaoluo/webapp/data/app.db")
 
 # 每条迁移必须是幂等的（IF NOT EXISTS / 先探测再改），
 # 这样无论从哪个旧库进来都能安全重放。
+def _has_col(c, table, col):
+    return any(r[1] == col for r in c.execute("PRAGMA table_info(%s)" % table))
+
+
+def _add_reply_col(c):
+    if not _has_col(c, "messages", "reply_to"):
+        c.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER")
+
+
 MIGRATIONS = [
     (1, "baseline", [
         # 建表逻辑在 app.py:init_db()，这里只登记基线版本
@@ -72,6 +81,40 @@ MIGRATIONS = [
            WHERE COALESCE(series,'') <> '' AND series_id IS NULL""",
         "CREATE INDEX IF NOT EXISTS idx_videos_series ON videos(series_id)",
     ]),
+    (8, "站内社交", [
+        _add_reply_col,
+        """CREATE TABLE IF NOT EXISTS mentions(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               message_id INTEGER NOT NULL,
+               user_id INTEGER NOT NULL,
+               room TEXT NOT NULL,
+               created_at TEXT DEFAULT (datetime('now','localtime'))
+           )""",
+        "CREATE INDEX IF NOT EXISTS idx_mention_user ON mentions(user_id, id)",
+        """CREATE TABLE IF NOT EXISTS pokes(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               room TEXT NOT NULL,
+               from_id INTEGER NOT NULL,
+               to_id INTEGER NOT NULL,
+               created_at TEXT DEFAULT (datetime('now','localtime'))
+           )""",
+        "CREATE INDEX IF NOT EXISTS idx_poke_to ON pokes(to_id, id)",
+        """CREATE TABLE IF NOT EXISTS read_state(
+               user_id INTEGER NOT NULL,
+               room TEXT NOT NULL,
+               last_id INTEGER DEFAULT 0,
+               PRIMARY KEY(user_id, room)
+           )""",
+        """CREATE TABLE IF NOT EXISTS bot_jobs(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               room TEXT NOT NULL,
+               trigger_id INTEGER NOT NULL DEFAULT 0,
+               reason TEXT,
+               status TEXT DEFAULT 'new',
+               created_at TEXT DEFAULT (datetime('now','localtime'))
+           )""",
+        "CREATE INDEX IF NOT EXISTS idx_botjob_status ON bot_jobs(status, id)",
+    ]),
 ]
 
 
@@ -99,7 +142,10 @@ def up(verbose=False):
             if num <= ver:
                 continue
             for sql in stmts:
-                c.execute(sql)
+                if callable(sql):
+                    sql(c)
+                else:
+                    c.execute(sql)
             c.execute("INSERT OR REPLACE INTO schema_version(version,name,applied_at) VALUES(?,?,?)",
                       (num, name, time.strftime("%Y-%m-%d %H:%M:%S")))
             applied.append((num, name))

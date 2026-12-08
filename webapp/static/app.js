@@ -1,6 +1,6 @@
 
 
-let me=null, room='lobby', lastId=0, timer=null, pendingFile=null, rooms=[], view='chat', feedObs=null;
+let me=null, room='lobby', lastId=0, timer=null, pendingFile=null, rooms=[], view='chat', feedObs=null, replyTo=null, membersCache=null;
 let polling=false;        // 防止上一轮还没回来就再发一轮（会重复渲染）
 let renderedIds=new Set(); // 已渲染过的消息 id，兜底去重
 
@@ -38,32 +38,48 @@ async function boot(){
   }
 }
 
+function roomEl(r){
+  const d=document.createElement('div');
+  d.className='room'+(r.id===room&&view==='chat'?' on':'');
+  const nm=document.createElement('span'); nm.className='rname';
+  nm.textContent=(r.kind==='dm'?'💬 ':'')+(r.name||r.id);
+  d.appendChild(nm);
+  if(r.unread){
+    const b=document.createElement('span'); b.className='badge';
+    b.textContent=r.unread>99?'99+':r.unread;
+    d.appendChild(b);
+  }
+  d.onclick=()=>selectRoom(r.id);
+  return d;
+}
+
 function renderRooms(){
   const el=document.getElementById('rooms'); el.innerHTML='';
   if(!me||!me.perms||me.perms.view_video!==false){
     const f=document.createElement('div');
     f.className='room'+(view==='feed'?' on':'');
-    f.textContent='🎬 视频';
-    f.onclick=showFeed;
-    el.appendChild(f);
+    f.textContent='🎬 视频'; f.onclick=showFeed; el.appendChild(f);
   }
   {
     const m=document.createElement('div');
     m.className='room'+(view==='media'?' on':'');
-    m.textContent='🍿 片库';
-    m.onclick=showMedia;
-    el.appendChild(m);
+    m.textContent='🍿 片库'; m.onclick=showMedia; el.appendChild(m);
   }
-  rooms.forEach(r=>{
-    const d=document.createElement('div');
-    d.className='room'+(r.id===room&&view==='chat'?' on':'');
-    d.textContent=r.name; d.onclick=()=>selectRoom(r.id);
-    el.appendChild(d);
-  });
+  rooms.filter(r=>r.kind!=='dm').forEach(r=>el.appendChild(roomEl(r)));
+  const dm=rooms.filter(r=>r.kind==='dm');
+  if(dm.length){
+    const t=document.createElement('div'); t.className='roomtag';
+    t.textContent='私信'; el.appendChild(t);
+    dm.forEach(r=>el.appendChild(roomEl(r)));
+  }
+  const add=document.createElement('div');
+  add.className='room add'; add.textContent='＋ 新私信';
+  add.onclick=function(){ openPick('dm'); };
+  el.appendChild(add);
 }
 
 function selectRoom(id){
-  room=id; lastId=0; renderedIds.clear(); view='chat';
+  room=id; lastId=0; renderedIds.clear(); view='chat'; cancelReply();
   document.body.classList.remove('feedmode');
   document.getElementById('feed').style.display='none';
   document.getElementById('media').classList.remove('on');
@@ -75,8 +91,15 @@ function selectRoom(id){
   document.getElementById('pw').style.display='none';
   document.getElementById('profile').style.display='none';
   document.querySelector('.main').style.display='flex';
-  document.getElementById('roomName').textContent=rooms.find(r=>r.id===id)?.name||id;
-  renderRooms(); pollLoop();
+  const r=rooms.find(x=>x.id===id);
+  document.getElementById('roomName').textContent=(r&&r.name)||id;
+  renderRooms(); pollLoop(); markRead(id);
+}
+
+async function markRead(rid){
+  try{ await api('/api/read',{method:'POST',body:new URLSearchParams({room:rid,last_id:lastId})}); }catch(e){}
+  const r=rooms.find(x=>x.id===rid);
+  if(r&&r.unread){ r.unread=0; renderRooms(); }
 }
 
 // 前台 2s 轮询，切到后台降到 15s——别让后台标签页白烧请求
@@ -101,6 +124,12 @@ async function poll(){
     const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<80;
     list.forEach(m=>appendMsg(m, box));
     if(atBottom) box.scrollTop=box.scrollHeight;
+    const rr=rooms.find(x=>x.id===room);
+    if(list.length && rr && rr.unread){
+      rr.unread=0;
+      api('/api/read',{method:'POST',body:new URLSearchParams({room:room,last_id:lastId})}).catch(()=>{});
+      renderRooms();
+    }
   }catch(e){ setLink('连接中断'); }
   finally{ polling=false; }
 }
@@ -108,6 +137,104 @@ async function poll(){
 function setLink(t){
   const el=document.getElementById('status');
   if(el) el.textContent=t;
+}
+
+function bodyHtml(m){
+  let s=esc(m.body||'');
+  (m.mentions||[]).forEach(function(n){
+    if(!n) return;
+    s=s.split('@'+esc(n)).join('<span class="at">@'+esc(n)+'</span>');
+  });
+  return s;
+}
+
+function ensureReplyBar(){
+  if(document.getElementById('replybar')) return document.getElementById('replybar');
+  const c=document.querySelector('.composer');
+  if(!c) return null;
+  const bar=document.createElement('div');
+  bar.id='replybar'; bar.className='replybar'; bar.hidden=true;
+  bar.innerHTML='<span class="rb-txt"></span><button class="rb-x" type="button" title="取消">×</button>';
+  bar.querySelector('.rb-x').onclick=cancelReply;
+  c.parentNode.insertBefore(bar,c);
+  return bar;
+}
+
+function setReply(m){
+  replyTo={id:m.id,who:m.username||'小洛',body:(m.body||'').slice(0,60)};
+  const bar=ensureReplyBar(); if(!bar) return;
+  bar.hidden=false;
+  bar.querySelector('.rb-txt').textContent='回复 '+replyTo.who+'：'+replyTo.body;
+  const box=document.getElementById('input');
+  if(box) box.focus();
+}
+
+function cancelReply(){
+  replyTo=null;
+  const bar=document.getElementById('replybar');
+  if(bar) bar.hidden=true;
+}
+
+function insertAt(name){
+  const box=document.getElementById('input'); if(!box) return;
+  box.value=(box.value?box.value.replace(/\s*$/,'')+' ':'')+'@'+name+' ';
+  box.focus();
+}
+
+async function doPoke(uid){
+  try{
+    const r=await api('/api/poke',{method:'POST',body:new URLSearchParams({room:room,uid:uid})});
+    if(r&&r.poke) appendPoke(r.poke);
+  }catch(e){ alert(e.message||'拍不动') }
+}
+
+function appendPoke(p){
+  const box=document.getElementById('msgs'); if(!box) return;
+  const d=document.createElement('div');
+  d.className='msg sys poke';
+  d.textContent='👋 '+(p.from_name||'有人')+' 拍了拍 '+(p.to_name||'某人');
+  box.appendChild(d); box.scrollTop=box.scrollHeight;
+}
+
+function ensurePick(){
+  if(document.getElementById('mpick')) return document.getElementById('mpick');
+  const d=document.createElement('div'); d.id='mpick'; d.className='mpick'; d.hidden=true;
+  d.innerHTML='<div class="mpbox"><div class="mphead"><b></b><button class="mpx" type="button">×</button></div><div class="mplist"></div></div>';
+  d.querySelector('.mpx').onclick=function(){ d.hidden=true; };
+  d.addEventListener('click',function(e){ if(e.target===d) d.hidden=true; });
+  document.body.appendChild(d);
+  return d;
+}
+
+async function openPick(mode){
+  const d=ensurePick();
+  if(!membersCache){
+    try{ membersCache=await api('/api/members'); }catch(e){ membersCache=[]; }
+  }
+  d.dataset.mode=mode;
+  d.querySelector('.mphead b').textContent = mode==='dm'?'选择私信对象':'选择要 @ 的人';
+  const list=d.querySelector('.mplist'); list.innerHTML='';
+  (membersCache||[]).forEach(function(p){
+    const row=document.createElement('div'); row.className='mprow';
+    const av=document.createElement('div'); av.className='ava sm';
+    if(p.avatar) av.style.backgroundImage="url('/api/avatar/"+p.uid+"')";
+    else av.textContent=(p.username||'?').slice(0,1);
+    const nm=document.createElement('span'); nm.textContent=p.username;
+    row.appendChild(av); row.appendChild(nm);
+    row.onclick=async function(){
+      d.hidden=true;
+      if(mode==='dm'){
+        try{
+          const r=await api('/api/dm/open',{method:'POST',body:new URLSearchParams({uid:p.uid})});
+          rooms=await api('/api/rooms'); renderRooms(); selectRoom(r.room);
+        }catch(e){ alert(e.message) }
+      } else {
+        insertAt(p.username);
+      }
+    };
+    list.appendChild(row);
+  });
+  d.hidden=false;
 }
 
 // 追加一条消息（轮询和 SSE 共用，保证同一条只渲染一次）
@@ -118,15 +245,39 @@ function appendMsg(m, box){
   renderedIds.add(m.id);
   if(renderedIds.size>2000) renderedIds.forEach(x=>{ if(x<lastId-500) renderedIds.delete(x); });
   const d=document.createElement('div');
-  d.className='msg'+(m.user_id===null||m.user_id===0?' sys':'')+(me&&m.user_id===me.id?' mine':'');
-  const who=m.user_id===0||m.user_id===null?'小洛':(m.username||'?');
+  const mine=me&&m.user_id===me.id;
+  const sys=(m.user_id===null||m.user_id===0||m.user_id===undefined);
+  d.className='msg'+(sys?' sys':'')+(mine?' mine':'');
+  const who=sys?'小洛':(m.username||'?');
   const avStyle=m.avatar?`style="background-image:url('/api/avatar/${m.uid}')"`:'';
   const avTxt=m.avatar?'':esc((who||'?').slice(0,1));
+  const quote=(m.reply_body||m.reply_user)
+    ? '<div class="quote"><b>'+esc(m.reply_user||'')+'</b>：'+esc(m.reply_body||'')+'</div>' : '';
+  const acts=(!sys&&!mine)
+    ? '<span class="acts"><button type="button" class="actlink" data-act="reply">回复</button>'
+      +'<button type="button" class="actlink" data-act="poke">拍一拍</button>'
+      +'<button type="button" class="actlink" data-act="at">@</button></span>' : '';
   d.innerHTML=`<div class="msg-head"><div class="ava sm" ${avStyle}>${avTxt}</div>
-    <span class="who">${esc(who)}</span></div>
-    <div class="body">${esc(m.body||'')}</div>
+    <span class="who">${esc(who)}</span>${acts}</div>
+    ${quote}
+    <div class="body">${bodyHtml(m)}</div>
     ${m.file_id?`<div class="file">📎 <a href="/api/files/${m.file_id}">${esc(m.file_name||'文件')}</a> (${fmt(m.file_size)})</div>`:''}
     <div class="time">${m.created_at}</div>`;
+  d.querySelectorAll('.actlink').forEach(function(b){
+    b.onclick=function(){
+      const act=b.dataset.act;
+      if(act==='reply') setReply(m);
+      else if(act==='poke') doPoke(m.uid);
+      else openPick('at');
+    };
+  });
+  if(!sys&&!mine){
+    const head=d.querySelector('.msg-head');
+    const av=d.querySelector('.ava');
+    const pk=function(){ doPoke(m.uid); };
+    if(head){ head.ondblclick=pk; head.style.cursor='pointer'; }
+    if(av){ av.ondblclick=function(e){ e.stopPropagation(); pk(); }; }
+  }
   box.appendChild(d);
 }
 
@@ -142,12 +293,17 @@ function connectSSE(){
     appendMsg(d.msg, box);
     if(atBottom) box.scrollTop=box.scrollHeight;
   });
+  sse.addEventListener('poke', function(ev){
+    let d; try{ d=JSON.parse(ev.data); }catch(e){ return; }
+    if(d.room!==room) return;
+    appendPoke(d.msg||{});
+  });
   sse.onopen=function(){
     setLink('已连接');
-    if(timer){ clearInterval(timer); timer=setInterval(poll,30000); }   // 长连接在，轮询只做兜底
+    if(timer){ clearInterval(timer); timer=setInterval(poll,30000); }
   };
   sse.onerror=function(){
-    if(timer){ clearInterval(timer); timer=setInterval(poll,2000); }    // 断了，回到高频轮询
+    if(timer){ clearInterval(timer); timer=setInterval(poll,2000); }
   };
 }
 
@@ -156,10 +312,11 @@ async function send(){
   const text=box.value.trim();
   if(!text&&!pendingFile) return;
   const fd=new FormData(); fd.append('room',room); fd.append('body',text);
+  if(replyTo) fd.append('reply_to',replyTo.id);
   if(pendingFile) fd.append('file_id',pendingFile.id);
   try{
     await api('/api/messages',{method:'POST',body:fd});
-    box.value=''; clearFile(); poll();
+    box.value=''; clearFile(); cancelReply(); poll();
   }catch(e){ alert(e.message) }
 }
 

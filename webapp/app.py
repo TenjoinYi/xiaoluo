@@ -473,6 +473,65 @@ def visible_rooms(u) -> list:
     return list(ROOMS.keys()) if u["is_admin"] else ["lobby"]
 
 
+DM_PREFIX = "dm:"
+
+
+def dm_room(a, b) -> str:
+    x, y = sorted([int(a), int(b)])
+    return "dm:%d:%d" % (x, y)
+
+
+def dm_members(room: str) -> list:
+    try:
+        kind, a, b = room.split(":")
+        if kind != "dm":
+            return []
+        return [int(a), int(b)]
+    except Exception:
+        return []
+
+
+def dm_peer(room: str, me: int):
+    ids = dm_members(room)
+    if len(ids) != 2 or me not in ids:
+        return None
+    return ids[0] if ids[1] == me else ids[1]
+
+
+def _bot_uid(c):
+    r = c.execute("SELECT id FROM users WHERE username IN ('小洛','xiaoluo') ORDER BY id LIMIT 1").fetchone()
+    return r["id"] if r else None
+
+
+def _parse_mentions(c, body: str) -> list:
+    import re as _re
+    out = []
+    for nm in _re.findall(r"@([^\s@，。！？,.!?:：]{1,24})", body or ""):
+        r = c.execute("SELECT id FROM users WHERE username=? AND disabled=0", (nm,)).fetchone()
+        if r and r["id"] not in out:
+            out.append(r["id"])
+    return out
+
+
+def _enqueue_bot(c, room: str, mid: int, me_id: int, body: str, reply_to: int):
+    bu = _bot_uid(c)
+    if not bu or me_id == bu:
+        return
+    hit = False
+    ids = dm_members(room)
+    if bu in ids:
+        hit = True
+    if "@小洛" in (body or "") or "@xiaoluo" in (body or ""):
+        hit = True
+    if reply_to:
+        pr = c.execute("SELECT user_id FROM messages WHERE id=?", (reply_to,)).fetchone()
+        if pr and pr["user_id"] == bu:
+            hit = True
+    if hit:
+        c.execute("INSERT INTO bot_jobs(room,trigger_id,reason) VALUES(?,?,?)",
+                  (room, mid, "social"))
+
+
 def safe_bot_path(src: str) -> Path:
     p = Path(src).resolve()
     for root in BOT_FILE_ROOTS:
@@ -570,28 +629,44 @@ _SSE_LOCK = threading.Lock()
 _SSE_CLIENTS = {}          # Queue -> user_id
 
 
-def sse_publish(room: str, payload: dict):
+def sse_publish(room: str, payload: dict, kind: str = "message"):
     """把新消息推给所有在线端；队列满了就丢这一条（前端还有兜底轮询）。"""
     with _SSE_LOCK:
         clients = list(_SSE_CLIENTS.keys())
     for q in clients:
         try:
-            q.put_nowait({"room": room, "msg": payload})
+            q.put_nowait({"room": room, "kind": kind, "msg": payload})
         except Exception:
             pass
 
 
+MSG_SELECT = """
+    SELECT m.id, m.user_id, m.body, m.file_id, m.created_at, m.room, m.reply_to,
+           u.username, u.uid, u.avatar,
+           f.name AS file_name, f.size AS file_size,
+           r.body AS reply_body, ru.username AS reply_user, r.user_id AS reply_uid,
+           (SELECT group_concat(u2.username, ',') FROM mentions mn
+              JOIN users u2 ON u2.id=mn.user_id WHERE mn.message_id=m.id) AS mention_names
+    FROM messages m
+    LEFT JOIN users u ON u.id=m.user_id
+    LEFT JOIN files f ON f.id=m.file_id
+    LEFT JOIN messages r ON r.id=m.reply_to
+    LEFT JOIN users ru ON ru.id=r.user_id
+"""
+
+
+def _msg_dict(r):
+    d = dict(r)
+    names = d.pop("mention_names", "") or ""
+    d["mentions"] = [x for x in names.split(",") if x]
+    if d.get("reply_body") is not None:
+        d["reply_body"] = (d["reply_body"] or "")[:120]
+    return d
+
+
 def _msg_row(c, mid: int):
-    r = c.execute("""
-        SELECT m.id, m.user_id, m.body, m.file_id, m.created_at, u.username,
-               u.uid, u.avatar,
-               f.name AS file_name, f.size AS file_size
-        FROM messages m
-        LEFT JOIN users u ON u.id=m.user_id
-        LEFT JOIN files f ON f.id=m.file_id
-        WHERE m.id=?
-    """, (mid,)).fetchone()
-    return dict(r) if r else {}
+    r = c.execute(MSG_SELECT + " WHERE m.id=?", (mid,)).fetchone()
+    return _msg_dict(r) if r else {}
 
 
 @app.get("/api/events")
@@ -613,8 +688,9 @@ def sse_events(request: Request):
                     continue
                 if not _can_see(u, item["room"]):
                     continue
-                yield "event: message\ndata: %s\n\n" % json.dumps(
-                    item, ensure_ascii=False)
+                yield "event: %s\ndata: %s\n\n" % (
+                    item.get("kind") or "message",
+                    json.dumps(item, ensure_ascii=False))
         finally:
             with _SSE_LOCK:
                 _SSE_CLIENTS.pop(q, None)
@@ -628,16 +704,40 @@ def sse_events(request: Request):
 @app.get("/api/rooms")
 def rooms(request: Request):
     u = need_user(request)
-    out = [{"id": "lobby", "name": ROOMS["lobby"]}]
+    out = [{"id": "lobby", "name": ROOMS["lobby"], "kind": "room"}]
     if u["is_admin"]:
-        out.append({"id": "xiaoluo", "name": ROOMS["xiaoluo"]})
+        out.append({"id": "xiaoluo", "name": ROOMS["xiaoluo"], "kind": "room"})
+    me = u["id"]
+    with db() as c:
+        mids = c.execute("SELECT id, username, uid, avatar FROM users").fetchall()
+        people = {r["id"]: dict(r) for r in mids}
+        dm_rows = c.execute(
+            "SELECT room, MAX(id) AS last_id FROM messages WHERE room LIKE 'dm:%' "
+            "GROUP BY room ORDER BY last_id DESC").fetchall()
+        for r in dm_rows:
+            peer_id = dm_peer(r["room"], me)
+            if not peer_id:
+                continue
+            p = people.get(peer_id) or {}
+            key = "dm:" + str(me)
+            last = c.execute(MSG_SELECT + " WHERE m.id=?", (r["last_id"],)).fetchone()
+            unread = c.execute(
+                "SELECT COUNT(*) FROM messages m WHERE m.room=? AND m.id>"
+                "(SELECT COALESCE(MAX(last_id),0) FROM read_state WHERE user_id=? AND room=?) "
+                "AND m.user_id<>?", (r["room"], me, r["room"], me)).fetchone()[0]
+            out.append({
+                "id": r["room"], "name": p.get("username") or "私信", "kind": "dm",
+                "uid": p.get("uid") or "", "avatar": p.get("avatar") or "",
+                "peer_id": peer_id, "unread": unread,
+                "last": ((last["body"] or "")[:40] if last else ""),
+            })
     return out
 
 
 def _can_see(user: sqlite3.Row, room: str) -> bool:
-    if room == "xiaoluo":
-        return bool(user["is_admin"])
-    return room in ROOMS
+    if room in ROOMS:
+        return True if room != "xiaoluo" else bool(user["is_admin"])
+    return dm_peer(room, user["id"]) is not None
 
 
 @app.get("/api/messages")
@@ -646,21 +746,22 @@ def get_messages(request: Request, room: str = "lobby", since: int = 0):
     if not _can_see(u, room):
         raise HTTPException(403, "无权访问该频道")
     with db() as c:
-        rows = c.execute("""
-            SELECT m.id, m.user_id, m.body, m.file_id, m.created_at, u.username,
-                   u.uid, u.avatar,
-                   f.name AS file_name, f.size AS file_size
-            FROM messages m
-            LEFT JOIN users u ON u.id=m.user_id
-            LEFT JOIN files f ON f.id=m.file_id
-            WHERE m.room=? AND m.id>? ORDER BY m.id ASC LIMIT 200
-        """, (room, since)).fetchall()
-    return [dict(r) for r in rows]
+        rows = c.execute(MSG_SELECT + " WHERE m.room=? AND m.id>? ORDER BY m.id ASC LIMIT 200",
+                         (room, since)).fetchall()
+    out = [_msg_dict(r) for r in rows]
+    if out:
+        with db() as c:
+            c.execute("INSERT INTO read_state(user_id,room,last_id) VALUES(?,?,?) "
+                      "ON CONFLICT(user_id,room) DO UPDATE SET "
+                      "last_id=MAX(last_id, excluded.last_id)",
+                      (u["id"], room, out[-1]["id"]))
+    return out
 
 
 @app.post("/api/messages")
 def post_message(request: Request, room: str = Form("lobby"),
-                 body: str = Form(""), file_id: int = Form(0)):
+                 body: str = Form(""), file_id: int = Form(0),
+                 reply_to: int = Form(0)):
     guard(request)
     u = need_user(request)
     if not _can_see(u, room):
@@ -678,12 +779,104 @@ def post_message(request: Request, room: str = Form("lobby"),
             f = c.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
             if not f:
                 raise HTTPException(404, "文件不存在")
-        c.execute("INSERT INTO messages(room,user_id,body,file_id) VALUES(?,?,?,?)",
-                  (room, u["id"], body, file_id or None))
+        if reply_to:
+            pr = c.execute("SELECT id, room FROM messages WHERE id=?", (reply_to,)).fetchone()
+            if not pr or pr["room"] != room:
+                reply_to = 0
+        c.execute("INSERT INTO messages(room,user_id,body,file_id,reply_to) VALUES(?,?,?,?,?)",
+                  (room, u["id"], body, file_id or None, reply_to or None))
         mid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        for uid_ in _parse_mentions(c, body):
+            c.execute("INSERT INTO mentions(message_id,user_id,room) VALUES(?,?,?)",
+                      (mid, uid_, room))
+        _enqueue_bot(c, room, mid, u["id"], body, reply_to or 0)
         payload = _msg_row(c, mid)
     sse_publish(room, payload)
-    return {"ok": True, "id": mid}
+    return {"ok": True, "id": mid, "msg": payload}
+
+
+# ---------------------------------------------------------------- 社交
+@app.get("/api/members")
+def members(request: Request):
+    u = need_user(request)
+    with db() as c:
+        rows = c.execute(
+            "SELECT id,username,uid,avatar,is_admin FROM users "
+            "WHERE disabled=0 AND id<>? ORDER BY is_admin DESC, uid", (u["id"],)).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/dm/open")
+def dm_open(request: Request, uid: str = Form(""), username: str = Form("")):
+    guard(request)
+    u = need_user(request)
+    with db() as c:
+        if uid:
+            r = c.execute("SELECT * FROM users WHERE uid=? AND disabled=0", (uid,)).fetchone()
+        else:
+            r = c.execute("SELECT * FROM users WHERE username=? AND disabled=0", (username,)).fetchone()
+        if not r:
+            raise HTTPException(404, "用户不存在")
+        if r["id"] == u["id"]:
+            raise HTTPException(400, "不能和自己私信")
+        room = dm_room(u["id"], r["id"])
+        c.execute("INSERT OR IGNORE INTO read_state(user_id,room,last_id) VALUES(?,?,0)", (u["id"], room))
+        c.execute("INSERT OR IGNORE INTO read_state(user_id,room,last_id) VALUES(?,?,0)", (r["id"], room))
+    return {"room": room,
+            "peer": {"id": r["id"], "username": r["username"],
+                     "uid": r["uid"], "avatar": r["avatar"]}}
+
+
+@app.post("/api/poke")
+def poke(request: Request, room: str = Form("lobby"), uid: str = Form("")):
+    guard(request)
+    u = need_user(request)
+    if not _can_see(u, room):
+        raise HTTPException(403, "无权访问该频道")
+    with db() as c:
+        t = c.execute("SELECT * FROM users WHERE uid=? AND disabled=0", (uid,)).fetchone()
+        if not t:
+            raise HTTPException(404, "用户不存在")
+        if t["id"] == u["id"]:
+            raise HTTPException(400, "不能拍自己")
+        c.execute("INSERT INTO pokes(room,from_id,to_id) VALUES(?,?,?)",
+                  (room, u["id"], t["id"]))
+        pid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        bu = _bot_uid(c)
+        if bu and t["id"] == bu:
+            c.execute("INSERT INTO bot_jobs(room,trigger_id,reason) VALUES(?,?,?)",
+                      (room, 0, "poke"))
+        payload = {"id": pid, "room": room, "from_id": u["id"], "to_id": t["id"],
+                   "from_name": u["username"], "to_name": t["username"],
+                   "from_uid": u["uid"], "to_uid": t["uid"]}
+    sse_publish(room, payload, kind="poke")
+    return {"ok": True, "poke": payload}
+
+
+@app.get("/api/pokes")
+def get_pokes(request: Request, since: int = 0):
+    u = need_user(request)
+    with db() as c:
+        rows = c.execute(
+            "SELECT p.id, p.room, p.from_id, p.to_id, p.created_at, "
+            "a.username AS from_name, a.uid AS from_uid, "
+            "b.username AS to_name, b.uid AS to_uid "
+            "FROM pokes p JOIN users a ON a.id=p.from_id JOIN users b ON b.id=p.to_id "
+            "WHERE p.id>? AND (p.to_id=? OR p.from_id=?) ORDER BY p.id LIMIT 50",
+            (since, u["id"], u["id"])).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/read")
+def mark_read(request: Request, room: str = Form("lobby"), last_id: int = Form(0)):
+    u = need_user(request)
+    if not _can_see(u, room):
+        raise HTTPException(403, "无权访问该频道")
+    with db() as c:
+        c.execute("INSERT INTO read_state(user_id,room,last_id) VALUES(?,?,?) "
+                  "ON CONFLICT(user_id,room) DO UPDATE SET "
+                  "last_id=MAX(last_id, excluded.last_id)", (u["id"], room, last_id))
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------- 文件
@@ -2097,6 +2290,32 @@ import migrations
 init_db()
 migrations.up()
 init_search()
+
+@app.post("/api/internal/say")
+def internal_say(request: Request, room: str = Form(...), body: str = Form(...),
+                 reply_to: int = Form(0)):
+    """小洛 bot 专用：仅允许本机调用，落库后走 SSE 推给在线用户。"""
+    ip = client_ip(request)
+    if ip not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "仅限本机")
+    body = (body or "").strip()
+    if not body:
+        raise HTTPException(400, "内容为空")
+    with db() as c:
+        bu = _bot_uid(c)
+        if not bu:
+            raise HTTPException(500, "没有小洛账号")
+        if reply_to:
+            pr = c.execute("SELECT id, room FROM messages WHERE id=?", (reply_to,)).fetchone()
+            if not pr or pr["room"] != room:
+                reply_to = 0
+        c.execute("INSERT INTO messages(room,user_id,body,reply_to) VALUES(?,?,?,?)",
+                  (room, bu, body[:4000], reply_to or None))
+        mid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        row = _msg_row(c, mid)
+    sse_publish(room, row, kind="message")
+    return row
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8100)
