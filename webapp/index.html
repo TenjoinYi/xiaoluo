@@ -70,21 +70,25 @@ body{background:transparent}
   background:linear-gradient(180deg,#f3f7fe 0%,#fafcff 46%,#fff 100%)}
 .aurora i{position:absolute;border-radius:50%;display:block;will-change:transform}
 .aurora i:nth-child(1){width:78vmax;height:78vmax;left:-24vmax;top:-30vmax;
-  background:radial-gradient(circle,rgba(122,166,255,.62) 0%,rgba(122,166,255,.2) 42%,rgba(122,166,255,0) 66%);
-  animation:drift1 56s ease-in-out infinite alternate}
+  background:radial-gradient(circle,rgba(104,152,255,.8) 0%,rgba(104,152,255,.3) 44%,rgba(104,152,255,0) 68%);
+  animation:drift1 46s ease-in-out infinite alternate}
 .aurora i:nth-child(2){width:64vmax;height:64vmax;right:-20vmax;top:-16vmax;
-  background:radial-gradient(circle,rgba(186,158,255,.48) 0%,rgba(186,158,255,.16) 42%,rgba(186,158,255,0) 66%);
-  animation:drift2 70s ease-in-out infinite alternate}
+  background:radial-gradient(circle,rgba(178,146,255,.66) 0%,rgba(178,146,255,.24) 44%,rgba(178,146,255,0) 68%);
+  animation:drift2 60s ease-in-out infinite alternate}
 .aurora i:nth-child(3){width:72vmax;height:72vmax;left:12vmax;bottom:-40vmax;
-  background:radial-gradient(circle,rgba(150,226,255,.54) 0%,rgba(150,226,255,.18) 42%,rgba(150,226,255,0) 66%);
-  animation:drift3 82s ease-in-out infinite alternate}
+  background:radial-gradient(circle,rgba(126,220,255,.7) 0%,rgba(126,220,255,.26) 44%,rgba(126,220,255,0) 68%);
+  animation:drift3 72s ease-in-out infinite alternate}
 .aurora i:nth-child(4){width:42vmax;height:42vmax;right:4vmax;bottom:-14vmax;
-  background:radial-gradient(circle,rgba(255,206,186,.4) 0%,rgba(255,206,186,.14) 42%,rgba(255,206,186,0) 66%);
-  animation:drift4 50s ease-in-out infinite alternate}
-@keyframes drift1{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(7vmax,5vmax,0) scale(1.14)}}
-@keyframes drift2{from{transform:translate3d(0,0,0) scale(1.05)}to{transform:translate3d(-6vmax,7vmax,0) scale(1)}}
-@keyframes drift3{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(9vmax,-6vmax,0) scale(1.12)}}
-@keyframes drift4{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(-5vmax,-5vmax,0) scale(1.18)}}
+  background:radial-gradient(circle,rgba(255,196,168,.55) 0%,rgba(255,196,168,.2) 44%,rgba(255,196,168,0) 68%);
+  animation:drift4 44s ease-in-out infinite alternate}
+.aurora i:nth-child(5){width:52vmax;height:52vmax;left:-8vmax;bottom:-16vmax;
+  background:radial-gradient(circle,rgba(255,170,220,.5) 0%,rgba(255,170,220,.18) 44%,rgba(255,170,220,0) 68%);
+  animation:drift5 64s ease-in-out infinite alternate}
+@keyframes drift1{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(13vmax,9vmax,0) scale(1.22)}}
+@keyframes drift2{from{transform:translate3d(0,0,0) scale(1.05)}to{transform:translate3d(-11vmax,12vmax,0) scale(1.06)}}
+@keyframes drift3{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(15vmax,-10vmax,0) scale(1.2)}}
+@keyframes drift4{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(-9vmax,-9vmax,0) scale(1.26)}}
+@keyframes drift5{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(8vmax,-7vmax,0) scale(1.16)}}
 @media (max-width:640px){
   .aurora i:nth-child(1){opacity:.85} .aurora i:nth-child(2){opacity:.8}
   .aurora i:nth-child(3){opacity:.9} .aurora i:nth-child(4){opacity:.75}
@@ -129,7 +133,7 @@ body{background:transparent}
 
 /* ---------- 主布局 ---------- */
 .shell{flex:1;display:flex;min-height:0;overflow:hidden}
-.sidebar{width:224px;flex:none;background:rgba(251,251,253,.5);
+.sidebar{width:224px;flex:none;background:rgba(251,251,253,.4);
   -webkit-backdrop-filter:saturate(180%) blur(22px);backdrop-filter:saturate(180%) blur(22px);
   border-right:1px solid var(--line-soft);
   display:flex;flex-direction:column}
@@ -149,15 +153,15 @@ body{background:transparent}
 .side-foot .btn.admin{color:var(--accent)}
 
 .main{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0;
-  background:rgba(255,255,255,.58)}
+  background:rgba(255,255,255,.46)}
 .top{flex:none;display:flex;align-items:center;justify-content:space-between;
   padding:14px 24px;border-bottom:1px solid var(--line-soft)}
 .top h2{font-size:19px;font-weight:600;letter-spacing:-.015em}
 .pill{font-size:11px;color:var(--muted);background:var(--surface);border-radius:980px;padding:4px 11px}
 
 .msgs{flex:1;overflow-y:auto;overscroll-behavior:contain;padding:22px 24px 8px;display:flex;flex-direction:column;gap:8px}
-.msg{max-width:min(620px,78%);background:var(--surface);border-radius:18px;padding:9px 14px 8px;
-  align-self:flex-start;border:1px solid transparent}
+.msg{max-width:min(620px,78%);background:rgba(255,255,255,.92);border-radius:18px;padding:9px 14px 8px;
+  align-self:flex-start;border:1px solid rgba(0,0,0,.05);box-shadow:0 1px 2px rgba(0,0,0,.04)}
 .msg.mine{background:var(--accent);color:#fff;align-self:flex-end}
 .msg.mine .who{color:rgba(255,255,255,.8)}
 .msg.mine .time{color:rgba(255,255,255,.6)}
