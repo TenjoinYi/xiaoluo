@@ -95,6 +95,79 @@ body{background:transparent}
 }
 @media (prefers-reduced-motion:reduce){.aurora i{animation:none}}
 
+
+/* ---------- 片库（影视聚合） ---------- */
+#media{display:none;flex-direction:column;flex:1;min-width:0;min-height:0;overflow:hidden}
+#media.on{display:flex}
+.media-head{display:flex;align-items:center;gap:10px;padding:12px 18px;
+  border-bottom:1px solid var(--line-soft);background:rgba(255,255,255,.62);
+  -webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
+.media-cats{display:flex;gap:6px;overflow-x:auto;flex:1;scrollbar-width:none}
+.media-cats::-webkit-scrollbar{display:none}
+.mcat{flex:0 0 auto;border:none;background:var(--surface);color:var(--muted);
+  padding:7px 14px;border-radius:999px;font-size:13px;cursor:pointer;
+  font-family:inherit;transition:.18s}
+.mcat:hover{background:#ececf0}
+.mcat.on{background:var(--accent);color:#fff;font-weight:500}
+.media-search input{width:180px;height:32px;border-radius:10px;border:1px solid var(--line);
+  background:#fff;padding:0 10px;font-size:13px;outline:none;font-family:inherit}
+.media-search input:focus{border-color:var(--accent)}
+.media-grid{flex:1;overflow-y:auto;padding:18px;display:grid;
+  grid-template-columns:repeat(auto-fill,minmax(128px,1fr));gap:20px 14px;align-content:start}
+.mcard{cursor:pointer;min-width:0}
+.mposter{position:relative;aspect-ratio:2/3;border-radius:14px;overflow:hidden;
+  background:linear-gradient(155deg,#dbe6ff,#c6d5fb 45%,#e6dcff);
+  box-shadow:0 2px 10px rgba(0,0,0,.07);transition:transform .18s}
+.mcard:hover .mposter{transform:translateY(-2px)}
+.mposter img{width:100%;height:100%;object-fit:cover;display:block}
+.mph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  font-size:34px;font-weight:600;color:rgba(255,255,255,.92);
+  text-shadow:0 2px 10px rgba(60,80,140,.22)}
+.mbadge{position:absolute;left:7px;top:7px;max-width:calc(100% - 14px);overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;background:rgba(0,0,0,.5);color:#fff;
+  font-size:11px;padding:2px 7px;border-radius:8px;
+  -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+.mtitle{margin-top:8px;font-size:13px;line-height:1.35;color:var(--text);
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.mmeta{margin-top:2px;font-size:11px;color:var(--muted2)}
+.mempty{grid-column:1/-1;padding:46px 0;text-align:center;color:var(--muted);font-size:14px}
+#mediaSheet{position:fixed;inset:0;z-index:200;display:none;align-items:center;
+  justify-content:center;padding:20px;background:rgba(20,22,30,.42);
+  -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+#mediaSheet.on{display:flex}
+.mdlg{position:relative;width:min(760px,100%);max-height:86vh;overflow:auto;
+  background:#fff;border-radius:22px;padding:24px;box-shadow:0 30px 80px rgba(0,0,0,.28)}
+.mclose{position:absolute;right:14px;top:14px;width:30px;height:30px;border-radius:50%;
+  border:none;background:var(--surface);cursor:pointer;font-size:13px;color:var(--muted)}
+.mhead{display:flex;gap:18px;align-items:flex-start}
+.mposter.big{width:124px;flex:0 0 124px;border-radius:14px}
+.mposter.big .mph{font-size:44px}
+.minfo{min-width:0;flex:1}
+.minfo h2{margin:0 0 6px;font-size:20px;line-height:1.3}
+.minfo .muted{font-size:13px;color:var(--muted)}
+.mtags{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 14px}
+.mtag{font-size:11px;padding:2px 8px;border-radius:8px;background:var(--surface);color:var(--muted)}
+.mdesc{margin:18px 0 4px;font-size:14px;line-height:1.7;color:#3a3a3c;white-space:pre-wrap}
+.meps{margin-top:18px;padding-top:16px;border-top:1px solid var(--line-soft)}
+.epwrap{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.ep{border:1px solid var(--line);background:#fff;border-radius:10px;padding:6px 11px;
+  font-size:12px;cursor:pointer;font-family:inherit;color:var(--text)}
+.ep:hover{border-color:var(--accent);color:var(--accent)}
+.ep.on{border-color:var(--accent);color:var(--accent);background:rgba(0,113,227,.06)}
+#mediaTip{position:fixed;left:50%;bottom:90px;transform:translate(-50%,12px);
+  background:rgba(29,29,31,.92);color:#fff;font-size:13px;padding:10px 16px;
+  border-radius:12px;opacity:0;pointer-events:none;transition:.25s;z-index:300;
+  max-width:82vw;text-align:center;line-height:1.5}
+#mediaTip.on{opacity:1;transform:translate(-50%,0)}
+@media(max-width:640px){
+  .media-head{padding:10px 12px;gap:8px}
+  .media-search input{width:104px}
+  .media-grid{padding:12px;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:16px 10px}
+  .mdlg{max-height:92vh;padding:18px}
+  .mposter.big{width:92px;flex:0 0 92px}
+  .minfo h2{font-size:17px}
+}
+
 /* ---------- 登录 ---------- */
 #auth{min-height:100%;display:flex;align-items:center;justify-content:center;padding:40px 20px;
   position:relative;z-index:1;background:transparent}
@@ -459,6 +532,21 @@ pre.code{background:var(--surface);border:1px solid var(--line-soft);border-radi
       <div class="shelf" id="shelf"></div>
     </section>
 
+    <section id="media">
+      <div class="media-head">
+        <div class="media-cats" id="mediaCats"></div>
+        <div class="media-search">
+          <input id="mediaQ" placeholder="搜索片名…"
+                 onkeydown="if(event.key==='Enter'){mediaQ=this.value.trim();loadMedia();}">
+        </div>
+      </div>
+      <div class="media-grid" id="mediaGrid"></div>
+    </section>
+
+    <div id="mediaSheet" onclick="if(event.target===this)closeMedia()">
+      <div class="mdlg" id="mdlg"></div>
+    </div>
+
     <div id="detail">
       <div class="dhead"><span id="dTitle">播放</span><button onclick="closeDetail()">✕</button></div>
       <video id="dVid" controls playsinline preload="metadata"></video>
@@ -605,6 +693,13 @@ function renderRooms(){
     f.onclick=showFeed;
     el.appendChild(f);
   }
+  {
+    const m=document.createElement('div');
+    m.className='room'+(view==='media'?' on':'');
+    m.textContent='🍿 片库';
+    m.onclick=showMedia;
+    el.appendChild(m);
+  }
   rooms.forEach(r=>{
     const d=document.createElement('div');
     d.className='room'+(r.id===room&&view==='chat'?' on':'');
@@ -617,6 +712,8 @@ function selectRoom(id){
   room=id; lastId=0; renderedIds.clear(); view='chat';
   document.body.classList.remove('feedmode');
   document.getElementById('feed').style.display='none';
+  document.getElementById('media').classList.remove('on');
+  document.getElementById('media').style.display='none';
   if(feedObs){ feedObs.disconnect(); }
   document.querySelectorAll('#feedList video').forEach(v=>v.pause());
   document.getElementById('msgs').innerHTML='';
@@ -786,6 +883,140 @@ async function pickAvatar(inp){
   inp.value='';
 }
 
+/* ---------------- 片库（影视聚合） ---------------- */
+let mediaCat='', mediaQ='', mediaBooted=false;
+
+async function showMedia(){
+  view='media';
+  document.body.classList.remove('feedmode');
+  document.getElementById('feed').style.display='none';
+  document.querySelector('.main').style.display='none';
+  ['admin','pw','profile'].forEach(id=>{const e=document.getElementById(id); if(e) e.style.display='none';});
+  document.getElementById('media').classList.add('on');
+  document.getElementById('media').style.display='flex';
+  clearInterval(timer);
+  renderRooms();
+  if(!mediaBooted){ await loadMediaCats(); mediaBooted=true; }
+  await loadMedia();
+}
+
+async function loadMediaCats(){
+  const cats=await api('/api/media/categories');
+  const box=document.getElementById('mediaCats');
+  box.innerHTML='<button class="mcat on" data-cat="">全部</button>';
+  cats.forEach(c=>{
+    const b=document.createElement('button');
+    b.className='mcat'; b.dataset.cat=c.key; b.textContent=c.name;
+    box.appendChild(b);
+  });
+  box.onclick=ev=>{
+    const b=ev.target.closest('button.mcat'); if(!b) return;
+    box.querySelectorAll('button.mcat').forEach(x=>x.classList.toggle('on',x===b));
+    mediaCat=b.dataset.cat||''; loadMedia();
+  };
+}
+
+async function loadMedia(){
+  const grid=document.getElementById('mediaGrid');
+  if(!grid) return;
+  grid.innerHTML='<div class="mempty">正在加载片库…</div>';
+  let url='/api/media/list?size=60&cat='+encodeURIComponent(mediaCat);
+  if(mediaQ) url+='&q='+encodeURIComponent(mediaQ);
+  let r=null;
+  try{ r=await api(url); }catch(e){ grid.innerHTML='<div class="mempty">加载失败：'+esc(e.message)+'</div>'; return; }
+  const items=(r&&r.items)||[];
+  grid.innerHTML='';
+  if(!items.length){ grid.innerHTML='<div class="mempty">没有找到片目</div>'; return; }
+  const frag=document.createDocumentFragment();
+  items.forEach(it=>frag.appendChild(mediaCard(it)));
+  grid.appendChild(frag);
+}
+
+function mediaHue(it){
+  let h=5381; const key=String(it.id||it.title||'');
+  for(let i=0;i<key.length;i++) h=((h<<5)+h+key.charCodeAt(i))>>>0;
+  return Math.round((h*137.508)%360);
+}
+
+function mediaCard(it){
+  const d=document.createElement('div');
+  d.className='mcard';
+  const ph=esc((it.title||'?').slice(0,1));
+  const hue=mediaHue(it);
+  d.innerHTML=
+    '<div class="mposter" style="background:linear-gradient(155deg,hsl('+hue+' 76% 90%),hsl('+((hue+38)%360)+' 62% 80%))">'+
+      (it.poster?'<img src="'+esc(it.poster)+'" alt="" loading="lazy">':'')+
+      '<span class="mph">'+ph+'</span>'+
+      (it.tag?'<span class="mbadge">'+esc(it.tag)+'</span>':'')+
+    '</div>'+
+    '<div class="mtitle">'+esc(it.title)+'</div>'+
+    '<div class="mmeta">'+esc([it.year,it.cat_name].filter(Boolean).join(' · '))+'</div>';
+  d.onclick=()=>openMedia(it.id);
+  return d;
+}
+
+async function openMedia(id){
+  const sheet=document.getElementById('mediaSheet'), dlg=document.getElementById('mdlg');
+  dlg.innerHTML='<div class="mempty">加载中…</div>';
+  sheet.classList.add('on');
+  let it=null;
+  try{ it=await api('/api/media/detail/'+encodeURIComponent(id)); }catch(e){}
+  if(!it){ dlg.innerHTML='<div class="mempty">片目不存在</div>'; return; }
+  const eps=Math.max(1,Math.min(it.episodes||1,60));
+  let chips='';
+  for(let i=1;i<=eps;i++) chips+='<button class="ep" data-ep="'+i+'">第 '+i+' 集</button>';
+  dlg.innerHTML=
+    '<button class="mclose" onclick="closeMedia()">✕</button>'+
+    '<div class="mhead">'+
+      '<div class="mposter big" style="background:linear-gradient(155deg,hsl('+mediaHue(it)+' 76% 90%),hsl('+((mediaHue(it)+38)%360)+' 62% 80%))">'+
+        (it.poster?'<img src="'+esc(it.poster)+'" alt="">':'')+
+        '<span class="mph">'+esc((it.title||'?').slice(0,1))+'</span>'+
+      '</div>'+
+      '<div class="minfo">'+
+        '<h2>'+esc(it.title)+'</h2>'+
+        '<div class="muted">'+esc([it.year,it.cat_name,(it.rating?('评分 '+it.rating):'')].filter(Boolean).join(' · '))+'</div>'+
+        '<div class="mtags">'+
+          (it.tag?'<span class="mtag">'+esc(it.tag)+'</span>':'')+
+          (it.source?'<span class="mtag">'+esc(it.source)+'</span>':'')+
+        '</div>'+
+        '<button class="btn primary" id="mFollowBtn" data-mid="'+esc(it.id)+'" data-title="'+esc(it.title)+'" data-ep="'+(it.episodes||0)+'">'+
+          (it.following?'✓ 已在追剧':'＋ 追剧')+'</button>'+
+      '</div>'+
+    '</div>'+
+    '<p class="mdesc">'+esc(it.desc||'暂无简介')+'</p>'+
+    '<div class="meps"><div class="muted" style="font-size:13px">选集</div>'+
+      '<div class="epwrap">'+chips+'</div></div>';
+
+  const fb=dlg.querySelector('#mFollowBtn');
+  fb.onclick=async()=>{
+    const fd=new FormData();
+    fd.append('mid',fb.dataset.mid); fd.append('title',fb.dataset.title);
+    fd.append('poster',''); fd.append('last_ep',fb.dataset.ep||'0');
+    try{
+      const j=await api('/api/media/follow',{method:'POST',body:fd});
+      fb.textContent=j.following?'✓ 已在追剧':'＋ 追剧';
+      mediaTip(j.following?'已加入追剧，更新了小洛会提醒你':'已取消追剧');
+    }catch(e){ mediaTip('操作失败：'+e.message); }
+  };
+  dlg.querySelectorAll('.ep').forEach(x=>{
+    x.onclick=()=>{
+      dlg.querySelectorAll('.ep').forEach(y=>y.classList.remove('on'));
+      x.classList.add('on');
+      mediaTip('第 '+x.dataset.ep+' 集：播放源还没接上，等影音库部署好就能直接看');
+    };
+  });
+}
+
+function closeMedia(){ document.getElementById('mediaSheet').classList.remove('on'); }
+
+function mediaTip(msg){
+  let t=document.getElementById('mediaTip');
+  if(!t){ t=document.createElement('div'); t.id='mediaTip'; document.body.appendChild(t); }
+  t.textContent=msg; void t.offsetWidth; t.classList.add('on');
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('on'),2600);
+}
+
+
 /* ---------------- 视频流 ---------------- */
 async function showFeed(){
   view='feed';
@@ -794,6 +1025,8 @@ async function showFeed(){
   document.getElementById('profile').style.display='none';
   document.getElementById('pw').style.display='none';
   document.getElementById('admin').style.display='none';
+  document.getElementById('media').classList.remove('on');
+  document.getElementById('media').style.display='none';
   document.getElementById('feed').style.display='flex';
   clearInterval(timer);
   renderRooms();

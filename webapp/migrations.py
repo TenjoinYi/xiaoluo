@@ -47,6 +47,14 @@ MIGRATIONS = [
         "CREATE INDEX IF NOT EXISTS idx_login_ip ON login_log(ip, created_at)",
         "CREATE INDEX IF NOT EXISTS idx_login_user ON login_log(username, created_at)",
     ]),
+    (5, "片库追剧", [
+        "CREATE TABLE IF NOT EXISTS media_follows("
+        "user_id INTEGER NOT NULL, media_id TEXT NOT NULL, title TEXT, poster TEXT, "
+        "last_ep INTEGER DEFAULT 0, "
+        "created_at TEXT DEFAULT (datetime('now','localtime')), "
+        "PRIMARY KEY(user_id, media_id))",
+        "CREATE INDEX IF NOT EXISTS idx_follow_user ON media_follows(user_id)",
+    ]),
 ]
 
 

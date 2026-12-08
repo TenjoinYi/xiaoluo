@@ -1394,6 +1394,128 @@ def api_search(request: Request, q: str = "", limit: int = 30):
     return {"q": q, "count": len(out), "expanded": [w for w, _ in terms], "results": out}
 
 
+# ---------------- 片库（影视聚合）：适配层 + mock ----------------
+# 接真机时 export MEDIA_API_BASE=https://xxx 即可，其余代码不动。
+MEDIA_API_BASE = os.environ.get("MEDIA_API_BASE", "").rstrip("/")
+MEDIA_TIMEOUT = float(os.environ.get("MEDIA_TIMEOUT", "8"))
+
+_MEDIA_CATS = [("movie", "电影"), ("tv", "电视剧"), ("anime", "动漫"),
+               ("variety", "综艺"), ("short", "短剧"), ("doc", "纪录片")]
+
+
+def _mk(mid, cat, title, year, tag, eps, desc, rating):
+    return {"id": mid, "cat": cat, "title": title, "year": year, "tag": tag,
+            "episodes": eps, "desc": desc, "rating": rating,
+            "poster": "", "source": mid.split(":")[0]}
+
+
+# mock 片库：等影音库接上以后，这里整段会被 adapter 的远程结果替换
+_MEDIA_MOCK = [
+    _mk("mock:1", "movie", "沙丘 2", 2024, "HD", 1, "保罗·厄崔迪与弗雷曼人联手，向阴谋家复仇。", 8.2),
+    _mk("mock:2", "movie", "奥本海默", 2023, "HD", 1, "原子弹之父的传记，诺兰用三小时的两条时间线拍了出来。", 8.8),
+    _mk("mock:3", "movie", "流浪地球 3", 2026, "预告", 1, "太阳危机倒计时，人类再次选择带着地球流浪。", 0),
+    _mk("mock:4", "movie", "疾速追杀 4", 2023, "HD", 1, "约翰·威克一路杀到巴黎，为了一个能拿回自由的决斗。", 7.8),
+    _mk("mock:5", "tv", "繁花", 2023, "全 30 集", 30, "九十年代上海滩，阿宝在股票和外贸里起落。", 8.4),
+    _mk("mock:6", "tv", "漫长的季节", 2023, "全 12 集", 12, "一桩悬了二十年的案子，三个老头用东北的秋天来讲。", 9.4),
+    _mk("mock:7", "tv", "三体", 2023, "全 30 集", 30, "物理学不存在了，人类第一次知道黑暗森林。", 8.7),
+    _mk("mock:8", "tv", "庆余年 第二季", 2024, "更新至 24 集", 36, "范闲假死回京，朝堂与北齐的棋越下越大。", 8.0),
+    _mk("mock:9", "anime", "葬送的芙莉莲", 2023, "全 28 集", 28, "千年精灵在勇者死后，重新走了一遍当年的路。", 9.3),
+    _mk("mock:10", "anime", "中国奇谭", 2023, "全 8 集", 8, "八个独立短片，把志怪和市井揉在一起。", 8.6),
+    _mk("mock:11", "anime", "蓝色巨星", 2023, "HD", 1, "三个少年用萨克斯把东京的夜空吹开。", 8.9),
+    _mk("mock:12", "anime", "赛博朋克：边缘行者", 2022, "全 10 集", 10, "夜之城的少年装上一身义体，代价是活不过二十五。", 9.2),
+    _mk("mock:13", "variety", "圆桌派 第七季", 2024, "更新至 12 期", 24, "一桌人，一壶茶，聊些不太着急的事。", 9.0),
+    _mk("mock:14", "variety", "一年一度喜剧大赛", 2024, "全 12 期", 12, "小体量喜剧的擂台，笑点密集到缺氧。", 8.5),
+    _mk("mock:15", "variety", "歌手 2026", 2026, "更新至 5 期", 12, "直播不修音，谁的嗓子在裸奔。", 7.2),
+    _mk("mock:16", "short", "开端", 2022, "全 15 集", 15, "公交车爆炸前一分钟，她第十三次醒来。", 7.9),
+    _mk("mock:17", "short", "夜宵摊的老板娘", 2026, "更新至 20 集", 40, "凌晨两点的城市，一碗面能接住多少故事。", 0),
+    _mk("mock:18", "doc", "蓝色星球 第三季", 2026, "更新至 06 集", 8, "BBC 把镜头再往深海里推了两千米。", 9.6),
+    _mk("mock:19", "doc", "河西走廊", 2015, "全 10 集", 10, "一条走廊，把中原和西域缝了两千年。", 9.7),
+    _mk("mock:20", "doc", "地球脉动 第三季", 2023, "全 8 集", 8, "从海岸到极地，镜头比我们更能吃苦。", 9.5),
+]
+
+_CAT_NAME = dict(_MEDIA_CATS)
+
+
+def _media_all():
+    """adapter 落点：接真机后这里换成 requests.get(MEDIA_API_BASE + '/api/list', ...)"""
+    return _MEDIA_MOCK
+
+
+def media_page(cat="", q="", page=1, size=24):
+    items = list(_media_all())
+    if q:
+        items = [i for i in items
+                 if q in i["title"] or q in (i.get("desc") or "")]
+    elif cat:
+        items = [i for i in items if i["cat"] == cat]
+    items.sort(key=lambda i: (i.get("rating") or 0), reverse=True)
+    total = len(items)
+    start = max(0, (page - 1) * size)
+    out = []
+    for it in items[start:start + size]:
+        out.append(dict(it, cat_name=_CAT_NAME.get(it["cat"], "其他")))
+    return out, total
+
+
+def media_get(mid):
+    return next((i for i in _media_all() if i["id"] == mid), None)
+
+
+@app.get("/api/media/categories")
+def media_categories(request: Request):
+    need_user(request)
+    return [{"key": k, "name": n} for k, n in _MEDIA_CATS]
+
+
+@app.get("/api/media/list")
+def media_list_api(request: Request, cat: str = "", q: str = "", page: int = 1, size: int = 24):
+    need_user(request)
+    items, total = media_page(cat=cat.strip(), q=q.strip(), page=page, size=min(size, 60))
+    return {"items": items, "total": total, "page": page, "has_more": page * size < total}
+
+
+@app.get("/api/media/detail/{mid:path}")
+def media_detail_api(request: Request, mid: str):
+    u = need_user(request)
+    it = media_get(mid)
+    if it is None:
+        raise HTTPException(404, "片目不存在")
+    with db() as c:
+        row = c.execute("SELECT last_ep FROM media_follows WHERE user_id=? AND media_id=?",
+                        (u["id"], mid)).fetchone()
+    item = dict(it, cat_name=_CAT_NAME.get(it["cat"], "其他"))
+    item["following"] = bool(row)
+    item["last_ep"] = (row["last_ep"] or 0) if row else 0
+    item["playing"] = bool(MEDIA_API_BASE)
+    return item
+
+
+@app.post("/api/media/follow")
+def media_follow(request: Request, mid: str = Form(...), title: str = Form(""),
+                 poster: str = Form(""), last_ep: int = Form(0)):
+    guard(request)
+    u = need_user(request)
+    with db() as c:
+        row = c.execute("SELECT 1 FROM media_follows WHERE user_id=? AND media_id=?",
+                        (u["id"], mid)).fetchone()
+        if row:
+            c.execute("DELETE FROM media_follows WHERE user_id=? AND media_id=?", (u["id"], mid))
+            return {"following": False}
+        c.execute("INSERT INTO media_follows(user_id,media_id,title,poster,last_ep) "
+                  "VALUES(?,?,?,?,?)", (u["id"], mid, title[:120], poster[:300], last_ep))
+        return {"following": True}
+
+
+@app.get("/api/media/follows")
+def media_follows(request: Request):
+    u = need_user(request)
+    with db() as c:
+        rows = c.execute("SELECT media_id,title,poster,last_ep,created_at FROM media_follows "
+                         "WHERE user_id=? ORDER BY created_at DESC", (u["id"],)).fetchall()
+    return [dict(r) for r in rows]
+
+
+
 import migrations
 
 init_db()
