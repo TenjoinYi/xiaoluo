@@ -1,0 +1,1278 @@
+"""小洛站 · 多用户应用（FastAPI + SQLite，无额外依赖）
+
+功能：
+- 注册（邀请码制）/ 登录 / 登出
+- 大厅聊天 + 小洛频道（仅管理员可见）
+- 文件上传 / 下载（登录后可访问）
+- 管理员：查看用户、生成邀请码、封禁
+- 小洛接口：POST /api/bot/send（X-Bot-Token），可发消息、可发服务器上的文件
+
+运行：uvicorn app:app --host 127.0.0.1 --port 8100
+"""
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+
+import bcrypt
+import uvicorn
+from fastapi import (Depends, FastAPI, File, Form, Header, HTTPException,
+                     Request, Response, UploadFile)
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
+                               StreamingResponse)
+
+BASE = Path("/root/xiaoluo/webapp")
+DATA = BASE / "data"
+UPLOADS = DATA / "uploads"
+AVATARS = DATA / "avatars"
+VIDEOS = DATA / "videos"
+COVERS = DATA / "covers"
+DATA.mkdir(parents=True, exist_ok=True)
+UPLOADS.mkdir(parents=True, exist_ok=True)
+AVATARS.mkdir(parents=True, exist_ok=True)
+VIDEOS.mkdir(parents=True, exist_ok=True)
+COVERS.mkdir(parents=True, exist_ok=True)
+
+MAX_VIDEO = 100 * 1024 * 1024              # 单条 100MB
+MAX_VIDEO_TOTAL = 5 * 1024 * 1024 * 1024   # 站点总量 5GB
+VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv")
+CATS = {"short": "短视频", "tv": "电视剧", "movie": "电影",
+        "anime": "动漫", "other": "其他"}
+
+DB = DATA / "app.db"
+BOT_TOKEN_FILE = DATA / "bot_token.txt"
+MAX_UPLOAD = 25 * 1024 * 1024          # 单文件 25MB
+SESSION_DAYS = 30
+ROOMS = {"lobby": "大厅", "xiaoluo": "小洛"}
+
+app = FastAPI(docs_url=None, redoc_url=None)
+
+
+# ---------------------------------------------------------------- 数据库
+def db():
+    c = sqlite3.connect(DB, timeout=15)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    return c
+
+
+def init_db():
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            uid TEXT UNIQUE,
+            pw TEXT NOT NULL,
+            avatar TEXT,
+            gender INTEGER DEFAULT 0,
+            tags TEXT DEFAULT '',
+            perm_file INTEGER DEFAULT 1,
+            perm_video INTEGER DEFAULT 1,
+            perm_vv INTEGER DEFAULT 1,
+            rate_dl INTEGER DEFAULT 0,
+            rate_ul INTEGER DEFAULT 0,
+            is_admin INTEGER DEFAULT 0,
+            disabled INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT (datetime('now','localtime'))
+        );
+        CREATE TABLE IF NOT EXISTS sessions(
+            token TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            expires INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS invites(
+            code TEXT PRIMARY KEY,
+            created_by INTEGER,
+            used_by INTEGER,
+            created_at TEXT DEFAULT (datetime('now','localtime'))
+        );
+        CREATE TABLE IF NOT EXISTS files(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            created_at TEXT DEFAULT (datetime('now','localtime'))
+        );
+        CREATE TABLE IF NOT EXISTS messages(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            room TEXT NOT NULL,
+            user_id INTEGER,
+            body TEXT,
+            file_id INTEGER,
+            created_at TEXT DEFAULT (datetime('now','localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_msg_room ON messages(room, id);
+        CREATE TABLE IF NOT EXISTS progress(
+            user_id INTEGER NOT NULL,
+            video_id INTEGER NOT NULL,
+            seconds REAL DEFAULT 0,
+            updated_at TEXT DEFAULT (datetime('now','localtime')),
+            PRIMARY KEY(user_id, video_id)
+        );
+        CREATE TABLE IF NOT EXISTS likes(
+            video_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            created_at TEXT DEFAULT (datetime('now','localtime')),
+            PRIMARY KEY(video_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS favorites(
+            video_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            created_at TEXT DEFAULT (datetime('now','localtime')),
+            PRIMARY KEY(video_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS comments(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            video_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            body TEXT NOT NULL,
+            created_at TEXT DEFAULT (datetime('now','localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_cmt_video ON comments(video_id, id);        CREATE TABLE IF NOT EXISTS videos(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id INTEGER NOT NULL,
+            title TEXT,
+            path TEXT NOT NULL,
+            cover TEXT,
+            size INTEGER NOT NULL,
+            duration REAL,
+            hidden INTEGER DEFAULT 0,
+            category TEXT DEFAULT 'short',
+            description TEXT DEFAULT '',
+            series TEXT DEFAULT '',
+            episode INTEGER DEFAULT 1,
+            created_at TEXT DEFAULT (datetime('now','localtime'))
+        );
+        """ )
+
+    with db() as c:
+        vcols = [r[1] for r in c.execute("PRAGMA table_info(videos)").fetchall()]
+        if "shares" not in vcols:
+            c.execute("ALTER TABLE videos ADD COLUMN shares INTEGER DEFAULT 0")
+        if "hidden" not in vcols:
+            c.execute("ALTER TABLE videos ADD COLUMN hidden INTEGER DEFAULT 0")
+        if "category" not in vcols:
+            c.execute("ALTER TABLE videos ADD COLUMN category TEXT DEFAULT 'short'")
+        for col, ddl in (("description", "ALTER TABLE videos ADD COLUMN description TEXT DEFAULT ''"),
+                         ("series", "ALTER TABLE videos ADD COLUMN series TEXT DEFAULT ''"),
+                         ("episode", "ALTER TABLE videos ADD COLUMN episode INTEGER DEFAULT 1")):
+            if col not in vcols:
+                c.execute(ddl)
+
+    # 迁移老库：补列
+    with db() as c:
+        cols = [r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()]
+        for col, ddl in (
+            ("uid", "ALTER TABLE users ADD COLUMN uid TEXT"),
+            ("avatar", "ALTER TABLE users ADD COLUMN avatar TEXT"),
+            ("gender", "ALTER TABLE users ADD COLUMN gender INTEGER DEFAULT 0"),
+            ("tags", "ALTER TABLE users ADD COLUMN tags TEXT DEFAULT ''"),
+            ("perm_file", "ALTER TABLE users ADD COLUMN perm_file INTEGER DEFAULT 1"),
+            ("perm_video", "ALTER TABLE users ADD COLUMN perm_video INTEGER DEFAULT 1"),
+            ("perm_vv", "ALTER TABLE users ADD COLUMN perm_vv INTEGER DEFAULT 1"),
+            ("rate_dl", "ALTER TABLE users ADD COLUMN rate_dl INTEGER DEFAULT 0"),
+            ("rate_ul", "ALTER TABLE users ADD COLUMN rate_ul INTEGER DEFAULT 0"),
+        ):
+            if col not in cols:
+                c.execute(ddl)
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_uid ON users(uid)")
+
+    # 预置管理员：用户名和密码都从环境变量读，仓库里不留明文。
+    #   XIAOLUO_ADMIN_USER / XIAOLUO_ADMIN_PW
+    with db() as c:
+        if c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+            user = os.environ.get("XIAOLUO_ADMIN_USER", "admin")
+            pw = os.environ.get("XIAOLUO_ADMIN_PW")
+            if pw:
+                c.execute(
+                    "INSERT OR IGNORE INTO users(username,uid,pw,is_admin) "
+                    "VALUES(?,?,?,1)",
+                    (user, "00000000",
+                     bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()))
+            else:
+                print("首次启动需要设置 XIAOLUO_ADMIN_PW 来创建管理员账号")
+
+    if not BOT_TOKEN_FILE.exists():
+        BOT_TOKEN_FILE.write_text(secrets.token_urlsafe(32), encoding="utf-8")
+        BOT_TOKEN_FILE.chmod(0o600)
+
+
+def bot_token() -> str:
+    return BOT_TOKEN_FILE.read_text(encoding="utf-8").strip()
+
+
+# ---------------------------------------------------------------- 账号规则
+# 用户名：2~16 位，中文 / 字母 / 数字 / 下划线，不能以数字开头
+USERNAME_RE = re.compile(r"^[\u4e00-\u9fa5A-Za-z_][\u4e00-\u9fa5A-Za-z0-9_]{1,15}$")
+
+
+def check_username(name: str):
+    if not USERNAME_RE.match(name or ""):
+        raise HTTPException(400, "用户名需 2~16 位，支持中文/字母/数字/下划线，不能以数字开头")
+    return name
+
+
+def check_password(pw: str):
+    """微信/QQ 风格：8~20 位，必须同时包含字母和数字"""
+    if not (8 <= len(pw) <= 20):
+        raise HTTPException(400, "密码需 8~20 位")
+    if not re.search(r"[A-Za-z]", pw) or not re.search(r"\d", pw):
+        raise HTTPException(400, "密码必须同时包含字母和数字")
+    if re.search(r"\s", pw):
+        raise HTTPException(400, "密码不能包含空格")
+    return pw
+
+
+def _require(user, perm):
+    if not (user[perm] if user[perm] is not None else 1):
+        raise HTTPException(403, "没有该权限，请联系管理员")
+
+
+def _stream(path, start, length, kbps=0):
+    """按 KB/s 限速输出文件；kbps=0 不限速"""
+    chunk = 64 * 1024
+    delay = (chunk / (kbps * 1024.0)) if kbps else 0
+    with open(path, "rb") as f:
+        f.seek(start)
+        left = length
+        while left > 0:
+            data = f.read(min(chunk, left))
+            if not data:
+                break
+            left -= len(data)
+            yield data
+            if delay:
+                time.sleep(delay)
+
+
+def next_uid() -> str:
+    with db() as c:
+        rows = c.execute("SELECT uid FROM users WHERE uid IS NOT NULL").fetchall()
+    n = max([int(r[0]) for r in rows if str(r[0]).isdigit()], default=-1) + 1
+    return "%08d" % n
+
+
+# ---------------------------------------------------------------- 鉴权
+def current_user(request: Request) -> Optional[sqlite3.Row]:
+    tok = request.cookies.get("sid")
+    if not tok:
+        return None
+    with db() as c:
+        row = c.execute(
+            "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id "
+            "WHERE s.token=? AND s.expires>? AND u.disabled=0",
+            (tok, int(time.time())),
+        ).fetchone()
+    return row
+
+
+def need_user(request: Request) -> sqlite3.Row:
+    u = current_user(request)
+    if not u:
+        raise HTTPException(401, "未登录")
+    return u
+
+
+def need_admin(request: Request) -> sqlite3.Row:
+    u = need_user(request)
+    if not u["is_admin"]:
+        raise HTTPException(403, "需要管理员")
+    return u
+
+
+def guard(request: Request):
+    """简单的 CSRF 防护：写操作必须带这个头（SameSite=Lax 再兜一层）"""
+    if request.headers.get("x-requested-with") != "fetch":
+        raise HTTPException(403, "bad request")
+
+
+# ---------------------------------------------------------------- 页面
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return FileResponse(BASE / "index.html", media_type="text/html")
+
+
+@app.get("/welcome", response_class=HTMLResponse)
+def welcome():
+    p = BASE / "static" / "welcome.html"
+    if not p.exists():
+        raise HTTPException(404, "welcome.html 未部署")
+    return FileResponse(p, media_type="text/html")
+
+
+# ---------------------------------------------------------------- 账号
+@app.get("/api/me")
+def me(request: Request):
+    u = current_user(request)
+    if not u:
+        return JSONResponse({"ok": False}, status_code=401)
+    return {"ok": True, "id": u["id"], "username": u["username"],
+            "uid": u["uid"], "avatar": u["avatar"],
+            "gender": u["gender"] or 0, "tags": u["tags"] or "",
+            "perms": {"file": bool(u["perm_file"]), "video": bool(u["perm_video"]),
+                      "view_video": bool(u["perm_vv"]),
+                      "rate_dl": u["rate_dl"] or 0, "rate_ul": u["rate_ul"] or 0},
+            "admin": bool(u["is_admin"])}
+
+
+@app.post("/api/login")
+def login(request: Request, response: Response, username: str = Form(...),
+          password: str = Form(...)):
+    guard(request)
+    with db() as c:
+        u = c.execute("SELECT * FROM users WHERE username=?",
+                      (username.strip(),)).fetchone()
+    if not u or u["disabled"]:
+        raise HTTPException(400, "用户名或密码错误")
+    if not bcrypt.checkpw(password.encode(), u["pw"].encode()):
+        raise HTTPException(400, "用户名或密码错误")
+    tok = secrets.token_urlsafe(32)
+    exp = int(time.time()) + SESSION_DAYS * 86400
+    with db() as c:
+        c.execute("INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)",
+                  (tok, u["id"], exp))
+    response.set_cookie("sid", tok, max_age=SESSION_DAYS * 86400,
+                        httponly=True, samesite="lax")
+    return {"ok": True}
+
+
+@app.post("/api/register")
+def register(request: Request, username: str = Form(...),
+             password: str = Form(...), invite: str = Form(...)):
+    guard(request)
+    username = (username or "").strip()
+    check_username(username)
+    check_password(password)
+    with db() as c:
+        inv = c.execute("SELECT * FROM invites WHERE code=?",
+                        (invite.strip(),)).fetchone()
+        if not inv or inv["used_by"]:
+            raise HTTPException(400, "邀请码无效或已使用")
+        uid = next_uid()
+        try:
+            c.execute("INSERT INTO users(username,uid,pw,perm_video) "
+                      "VALUES(?,?,?,1)",
+                      (username, uid,
+                       bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()))
+        except sqlite3.IntegrityError:
+            raise HTTPException(400, "用户名或 UID 已存在")
+        row = c.execute("SELECT id FROM users WHERE username=?",
+                        (username,)).fetchone()[0]
+        c.execute("UPDATE invites SET used_by=? WHERE code=?", (row, invite))
+    return {"ok": True, "uid": uid}
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response):
+    tok = request.cookies.get("sid")
+    if tok:
+        with db() as c:
+            c.execute("DELETE FROM sessions WHERE token=?", (tok,))
+    response.delete_cookie("sid")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 聊天
+@app.get("/api/rooms")
+def rooms(request: Request):
+    u = need_user(request)
+    out = [{"id": "lobby", "name": ROOMS["lobby"]}]
+    if u["is_admin"]:
+        out.append({"id": "xiaoluo", "name": ROOMS["xiaoluo"]})
+    return out
+
+
+def _can_see(user: sqlite3.Row, room: str) -> bool:
+    if room == "xiaoluo":
+        return bool(user["is_admin"])
+    return room in ROOMS
+
+
+@app.get("/api/messages")
+def get_messages(request: Request, room: str = "lobby", since: int = 0):
+    u = need_user(request)
+    if not _can_see(u, room):
+        raise HTTPException(403, "无权访问该频道")
+    with db() as c:
+        rows = c.execute("""
+            SELECT m.id, m.user_id, m.body, m.file_id, m.created_at, u.username,
+                   u.uid, u.avatar,
+                   f.name AS file_name, f.size AS file_size
+            FROM messages m
+            LEFT JOIN users u ON u.id=m.user_id
+            LEFT JOIN files f ON f.id=m.file_id
+            WHERE m.room=? AND m.id>? ORDER BY m.id ASC LIMIT 200
+        """, (room, since)).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/messages")
+def post_message(request: Request, room: str = Form("lobby"),
+                 body: str = Form(""), file_id: int = Form(0)):
+    guard(request)
+    u = need_user(request)
+    if not _can_see(u, room):
+        raise HTTPException(403, "无权访问该频道")
+    body = (body or "").strip()
+    if not body and not file_id:
+        raise HTTPException(400, "空消息")
+    if len(body) > 4000:
+        raise HTTPException(400, "消息过长")
+    with db() as c:
+        if file_id:
+            f = c.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+            if not f:
+                raise HTTPException(404, "文件不存在")
+        c.execute("INSERT INTO messages(room,user_id,body,file_id) VALUES(?,?,?,?)",
+                  (room, u["id"], body, file_id or None))
+        mid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+    return {"ok": True, "id": mid}
+
+
+# ---------------------------------------------------------------- 文件
+@app.post("/api/upload")
+async def upload(request: Request, file: UploadFile = File(...)):
+    guard(request)
+    u = need_user(request)
+    _require(u, "perm_file")
+    _ul = (u["rate_ul"] or 0) * 1024.0
+    name = os.path.basename(file.filename or "file")
+    name = name.replace("\x00", "")[:120] or "file"
+    ext = os.path.splitext(name)[1][:16]
+    stored = "%d_%s%s" % (int(time.time()), secrets.token_hex(6), ext)
+    dest = UPLOADS / stored
+    size = 0
+    with open(dest, "wb") as f:
+        while True:
+            chunk = await file.read(1 << 20)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_UPLOAD:
+                f.close()
+                dest.unlink(missing_ok=True)
+                raise HTTPException(413, "文件超过 25MB")
+            f.write(chunk)
+            if _ul:
+                time.sleep(len(chunk) / _ul)
+    with db() as c:
+        c.execute("INSERT INTO files(owner_id,name,path,size) VALUES(?,?,?,?)",
+                  (u["id"], name, stored, size))
+        fid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+    return {"ok": True, "id": fid, "name": name, "size": size}
+
+
+@app.get("/api/files/{fid}")
+def download(request: Request, fid: int):
+    u = need_user(request)
+    _require(u, "perm_file")
+    with db() as c:
+        f = c.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+    if not f:
+        raise HTTPException(404, "文件不存在")
+    p = UPLOADS / f["path"]
+    if not p.exists():
+        raise HTTPException(404, "文件已丢失")
+    from urllib.parse import quote
+    size = p.stat().st_size
+    disp = "attachment; filename*=UTF-8''" + quote(f["name"])
+    return StreamingResponse(_stream(p, 0, size, u["rate_dl"] or 0),
+                             media_type="application/octet-stream",
+                             headers={"Content-Disposition": disp,
+                                      "Content-Length": str(size)})
+
+
+@app.get("/api/files")
+def recent_files(request: Request, limit: int = 20):
+    need_user(request)
+    with db() as c:
+        rows = c.execute("""
+            SELECT f.id, f.name, f.size, f.created_at, u.username
+            FROM files f LEFT JOIN users u ON u.id=f.owner_id
+            ORDER BY f.id DESC LIMIT ?
+        """, (min(limit, 100),)).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------- 管理员
+@app.get("/api/admin/users")
+def admin_users(request: Request):
+    need_admin(request)
+    with db() as c:
+        rows = c.execute("""
+            SELECT id, username, uid, avatar, gender, tags, is_admin, disabled,
+                   perm_file, perm_video, perm_vv, rate_dl, rate_ul,
+                   created_at FROM users ORDER BY uid
+        """).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/admin/invite")
+def admin_invite(request: Request):
+    guard(request)
+    u = need_admin(request)
+    code = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:8]
+    with db() as c:
+        c.execute("INSERT INTO invites(code,created_by) VALUES(?,?)",
+                  (code, u["id"]))
+    return {"ok": True, "code": code}
+
+
+@app.get("/api/admin/invites")
+def admin_invites(request: Request):
+    need_admin(request)
+    with db() as c:
+        rows = c.execute("""
+            SELECT i.code, i.created_at, i.used_by, u.username AS used_name
+            FROM invites i LEFT JOIN users u ON u.id=i.used_by
+            ORDER BY i.created_at DESC LIMIT 30
+        """).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/admin/toggle")
+def admin_toggle(request: Request, user_id: int = Form(...)):
+    guard(request)
+    u = need_admin(request)
+    if user_id == u["id"]:
+        raise HTTPException(400, "不能封禁自己")
+    with db() as c:
+        c.execute("UPDATE users SET disabled = 1-disabled WHERE id=?", (user_id,))
+    return {"ok": True}
+
+
+@app.post("/api/admin/perms")
+def admin_perms(request: Request, user_id: int = Form(...),
+                perm_file: int = Form(1), perm_video: int = Form(1),
+                perm_vv: int = Form(1), rate_dl: int = Form(0),
+                rate_ul: int = Form(0)):
+    guard(request)
+    me = need_admin(request)
+    if user_id == me["id"]:
+        raise HTTPException(400, "不能修改自己的权限")
+    rate_dl = max(0, min(int(rate_dl), 102400))
+    rate_ul = max(0, min(int(rate_ul), 102400))
+    with db() as c:
+        c.execute("UPDATE users SET perm_file=?, perm_video=?, perm_vv=?, "
+                  "rate_dl=?, rate_ul=? WHERE id=?",
+                  (1 if perm_file else 0, 1 if perm_video else 0,
+                   1 if perm_vv else 0, rate_dl, rate_ul, user_id))
+    return {"ok": True}
+
+
+@app.post("/api/admin/purge_user")
+def admin_purge_user(request: Request, user_id: int = Form(...)):
+    guard(request)
+    me = need_admin(request)
+    if user_id == me["id"]:
+        raise HTTPException(400, "不能清除自己")
+    with db() as c:
+        row = c.execute("SELECT id,uid FROM users WHERE id=?", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "用户不存在")
+        base = "已注销用户" + str(row["uid"] or "")
+        name = base
+        i = 1
+        while c.execute("SELECT 1 FROM users WHERE username=? AND id<>?",
+                        (name, user_id)).fetchone():
+            i += 1
+            name = base + "_" + str(i)
+        c.execute("UPDATE users SET username=?, disabled=1, is_admin=0, "
+                  "avatar=NULL, tags='' WHERE id=?", (name, user_id))
+        c.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        c.execute("DELETE FROM invites WHERE used_by=?", (user_id,))
+    return {"ok": True, "username": name, "kept_content": True}
+
+
+@app.get("/api/admin/stats")
+def admin_stats(request: Request):
+    need_admin(request)
+    with db() as c:
+        users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        msgs = c.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        files = c.execute("SELECT COUNT(*), COALESCE(SUM(size),0) FROM files").fetchone()
+        sess = c.execute("SELECT COUNT(*) FROM sessions WHERE expires>?",
+                         (int(time.time()),)).fetchone()[0]
+    return {"users": users, "messages": msgs, "files": files[0],
+            "storage": files[1], "sessions": sess}
+
+
+# ---------------------------------------------------------------- 个人资料
+@app.get("/api/profile")
+def get_profile(request: Request):
+    u = need_user(request)
+    return {"username": u["username"], "uid": u["uid"],
+            "gender": u["gender"] or 0, "tags": u["tags"] or "",
+            "avatar": u["avatar"], "admin": bool(u["is_admin"])}
+
+
+@app.post("/api/profile")
+def update_profile(request: Request, username: str = Form(""),
+                   gender: int = Form(0), tags: str = Form("")):
+    guard(request)
+    u = need_user(request)
+    name = (username or "").strip() or u["username"]
+    if name != u["username"]:
+        check_username(name)
+        with db() as c:
+            if c.execute("SELECT 1 FROM users WHERE username=? AND id<>?",
+                         (name, u["id"])).fetchone():
+                raise HTTPException(400, "这个昵称已经有人用了")
+    if gender not in (0, 1, 2):
+        gender = 0
+    parts = [p.strip()[:8] for p in re.split(r"[,，]", tags or "") if p.strip()]
+    parts = parts[:5]
+    with db() as c:
+        c.execute("UPDATE users SET username=?, gender=?, tags=? WHERE id=?",
+                  (name, gender, ",".join(parts), u["id"]))
+    return {"ok": True, "username": name, "gender": gender,
+            "tags": ",".join(parts)}
+
+
+@app.post("/api/avatar")
+async def upload_avatar(request: Request, file: UploadFile = File(...)):
+    guard(request)
+    u = need_user(request)
+    data = await file.read()
+    if len(data) > 2 * 1024 * 1024:
+        raise HTTPException(413, "头像不能超过 2MB")
+    if data[:3] == b"\xff\xd8\xff":
+        ext = "jpg"
+    elif data[:8] == b"\x89PNG\r\n\x1a\n":
+        ext = "png"
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        ext = "webp"
+    else:
+        raise HTTPException(400, "只支持 JPG / PNG / WebP")
+    name = "%s_%d.%s" % (u["uid"], int(time.time()), ext)
+    (AVATARS / name).write_bytes(data)
+    with db() as c:
+        old = c.execute("SELECT avatar FROM users WHERE id=?",
+                        (u["id"],)).fetchone()[0]
+        c.execute("UPDATE users SET avatar=? WHERE id=?", (name, u["id"]))
+    if old:
+        try:
+            (AVATARS / old).unlink(missing_ok=True)
+        except Exception:
+            pass
+    return {"ok": True, "avatar": name, "url": "/api/avatar/" + u["uid"]}
+
+
+@app.get("/api/avatar/{uid}")
+def get_avatar(request: Request, uid: str):
+    need_user(request)
+    with db() as c:
+        row = c.execute("SELECT avatar FROM users WHERE uid=?", (uid,)).fetchone()
+    if not row or not row["avatar"]:
+        raise HTTPException(404, "无头像")
+    p = AVATARS / row["avatar"]
+    if not p.exists():
+        raise HTTPException(404, "头像文件丢失")
+    return FileResponse(p)
+
+
+# ---------------------------------------------------------------- 视频
+def _range_file(request: Request, path: Path, media: str, kbps: int = 0):
+    """支持 HTTP Range，视频才能拖动进度条。"""
+    size = path.stat().st_size
+    rng = request.headers.get("range")
+    if not rng:
+        return FileResponse(path, media_type=media,
+                            headers={"Accept-Ranges": "bytes"})
+    m = re.match(r"bytes=(\d*)-(\d*)", rng)
+    if not m:
+        raise HTTPException(416, "bad range")
+    start = int(m.group(1) or 0)
+    end = int(m.group(2) or (size - 1))
+    end = min(end, size - 1)
+    if start > end:
+        raise HTTPException(416, "bad range")
+    length = end - start + 1
+
+    def it():
+        chunk = 64 * 1024
+        delay = (chunk / (kbps * 1024.0)) if kbps else 0
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = length
+            while left > 0:
+                data = f.read(min(chunk, left))
+                if not data:
+                    break
+                left -= len(data)
+                yield data
+                if delay:
+                    time.sleep(delay)
+
+    return StreamingResponse(
+        it(), status_code=206, media_type=media,
+        headers={"Content-Range": "bytes %d-%d/%d" % (start, end, size),
+                 "Accept-Ranges": "bytes",
+                 "Content-Length": str(length)})
+
+
+@app.post("/api/video/upload")
+async def upload_video(request: Request, title: str = Form(""),
+                       category: str = Form("short"),
+                       series: str = Form(""), episode: int = Form(1),
+                       description: str = Form(""),
+                       file: UploadFile = File(...)):
+    if category not in CATS:
+        category = "short"
+    guard(request)
+    u = need_user(request)
+    _require(u, "perm_video")
+    _ul = (u["rate_ul"] or 0) * 1024.0
+    with db() as c:
+        used = c.execute("SELECT COALESCE(SUM(size),0) FROM videos").fetchone()[0]
+    if used >= MAX_VIDEO_TOTAL:
+        raise HTTPException(413, "站点视频空间已满")
+
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in VIDEO_EXTS:
+        raise HTTPException(400, "只支持 mp4 / mov / m4v / webm / mkv")
+
+    stored = "%d_%s%s" % (int(time.time()), secrets.token_hex(6), ext)
+    dest = VIDEOS / stored
+    size = 0
+    with open(dest, "wb") as f:
+        while True:
+            chunk = await file.read(1 << 20)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_VIDEO:
+                f.close()
+                dest.unlink(missing_ok=True)
+                raise HTTPException(413, "单个视频不能超过 100MB")
+            f.write(chunk)
+            if _ul:
+                time.sleep(len(chunk) / _ul)
+
+    duration = None
+    cover_name = stored.rsplit(".", 1)[0] + ".jpg"
+    cover_path = COVERS / cover_name
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", str(dest)],
+            capture_output=True, text=True, timeout=25)
+        duration = float((r.stdout or "0").strip() or 0) or None
+    except Exception:
+        pass
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", "0.5", "-i", str(dest), "-frames:v", "1",
+             "-vf", "scale=360:-2", str(cover_path)],
+            capture_output=True, timeout=60)
+    except Exception:
+        pass
+
+    with db() as c:
+        c.execute("INSERT INTO videos(owner_id,title,path,cover,size,duration,"
+                  "category,series,episode,description) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                  (u["id"], (title or "").strip()[:60], stored,
+                   cover_name if cover_path.exists() else None, size, duration,
+                   category, (series or "").strip()[:60], max(1, int(episode)),
+                   (description or "").strip()[:500]))
+        vid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+    return {"ok": True, "id": vid, "size": size, "duration": duration}
+
+
+@app.get("/api/shelf")
+def shelf(request: Request, cat: str = "tv"):
+    u = need_user(request)
+    _require(u, "perm_vv")
+    with db() as c:
+        rows = c.execute(
+            "SELECT v.id, v.title, v.series, v.episode, v.duration, v.category, "
+            "       (v.cover IS NOT NULL) AS has_cover, u.username "
+            "FROM videos v LEFT JOIN users u ON u.id=v.owner_id "
+            "WHERE v.hidden=0 AND v.category=? ORDER BY v.series DESC, v.episode, v.id",
+            (cat,)).fetchall()
+    groups = {}
+    out = []
+    for r in rows:
+        key = (r["series"] or "") or ("#%d" % r["id"])
+        g = groups.get(key)
+        if g is None:
+            g = dict(r)
+            g["count"] = 1
+            g["latest"] = r["id"]
+            groups[key] = g
+            out.append(g)
+        else:
+            g["count"] += 1
+            if r["episode"] and g["episode"] and r["episode"] < g["episode"]:
+                g["id"] = r["id"]
+                g["episode"] = r["episode"]
+    return out
+
+
+@app.get("/api/video_info/{vid}")
+def video_info(request: Request, vid: int):
+    u = need_user(request)
+    _require(u, "perm_vv")
+    with db() as c:
+        v = c.execute("SELECT * FROM videos WHERE id=? AND hidden=0", (vid,)).fetchone()
+        if not v:
+            raise HTTPException(404, "视频不存在")
+        eps = []
+        if v["series"]:
+            eps = [dict(e) for e in c.execute(
+                "SELECT id,title,episode,duration FROM videos WHERE hidden=0 AND series=? "
+                "ORDER BY episode, id", (v["series"],)).fetchall()]
+        p = c.execute("SELECT seconds FROM progress WHERE user_id=? AND video_id=?",
+                      (u["id"], vid)).fetchone()
+    return {"id": v["id"], "title": v["title"], "desc": v["description"] or "",
+            "series": v["series"] or "", "episode": v["episode"] or 1,
+            "duration": v["duration"], "category": v["category"],
+            "progress": (p["seconds"] if p else 0), "episodes": eps}
+
+
+@app.post("/api/progress")
+def save_progress(request: Request, video_id: int = Form(...), seconds: float = Form(0)):
+    guard(request)
+    u = need_user(request)
+    with db() as c:
+        c.execute("INSERT INTO progress(user_id,video_id,seconds,updated_at) "
+                  "VALUES(?,?,?,datetime('now','localtime')) "
+                  "ON CONFLICT(user_id,video_id) DO UPDATE SET "
+                  "seconds=excluded.seconds, updated_at=excluded.updated_at",
+                  (u["id"], video_id, max(0.0, float(seconds))))
+    return {"ok": True}
+
+@app.get("/api/feed")
+def feed(request: Request, limit: int = 20, before: int = 0, cat: str = ""):
+    u = need_user(request)
+    _require(u, "perm_vv")
+    q = ("SELECT v.id, v.title, v.category, v.size, v.duration, v.created_at, "
+         "       (v.cover IS NOT NULL) AS has_cover, "
+         "       u.username, u.uid, u.avatar "
+         "FROM videos v LEFT JOIN users u ON u.id=v.owner_id ")
+    where = "WHERE v.hidden=0"
+    args = []
+    if cat in CATS:
+        where += " AND v.category=?"
+        args.append(cat)
+    with db() as c:
+        if before:
+            rows = c.execute(q + where + " AND v.id<? ORDER BY v.id DESC LIMIT ?",
+                             (*args, before, min(limit, 50))).fetchall()
+        else:
+            rows = c.execute(q + where + " ORDER BY v.id DESC LIMIT ?",
+                             (*args, min(limit, 50))).fetchall()
+    out = [dict(r) for r in rows]
+    with db() as c:
+        for r in out:
+            r.update(_vcounts(c, r["id"], u["id"]))
+    return out
+
+
+@app.get("/api/video/{vid}")
+def get_video(request: Request, vid: int):
+    u = need_user(request)
+    _require(u, "perm_vv")
+    with db() as c:
+        row = c.execute("SELECT path FROM videos WHERE id=?", (vid,)).fetchone()
+    if not row:
+        raise HTTPException(404, "视频不存在")
+    p = VIDEOS / row["path"]
+    if not p.exists():
+        raise HTTPException(404, "视频文件丢失")
+    return _range_file(request, p, "video/mp4", u["rate_dl"] or 0)
+
+
+@app.get("/api/cover/{vid}")
+def get_cover(request: Request, vid: int):
+    u = need_user(request)
+    _require(u, "perm_vv")
+    with db() as c:
+        row = c.execute("SELECT cover FROM videos WHERE id=?", (vid,)).fetchone()
+    if not row or not row["cover"]:
+        raise HTTPException(404, "无封面")
+    p = COVERS / row["cover"]
+    if not p.exists():
+        raise HTTPException(404, "封面丢失")
+    return FileResponse(p, media_type="image/jpeg")
+
+
+def _vcounts(c, vid, uid):
+    return {
+        "like_count": c.execute("SELECT COUNT(*) FROM likes WHERE video_id=?", (vid,)).fetchone()[0],
+        "fav_count": c.execute("SELECT COUNT(*) FROM favorites WHERE video_id=?", (vid,)).fetchone()[0],
+        "comment_count": c.execute("SELECT COUNT(*) FROM comments WHERE video_id=?", (vid,)).fetchone()[0],
+        "shares": c.execute("SELECT COALESCE(shares,0) FROM videos WHERE id=?", (vid,)).fetchone()[0],
+        "liked": bool(c.execute("SELECT 1 FROM likes WHERE video_id=? AND user_id=?",
+                                (vid, uid)).fetchone()),
+        "favorited": bool(c.execute("SELECT 1 FROM favorites WHERE video_id=? AND user_id=?",
+                                    (vid, uid)).fetchone()),
+    }
+
+
+@app.post("/api/video/{vid}/like")
+def like_video(request: Request, vid: int):
+    guard(request)
+    u = need_user(request)
+    with db() as c:
+        if c.execute("SELECT 1 FROM videos WHERE id=?", (vid,)).fetchone() is None:
+            raise HTTPException(404, "视频不存在")
+        if c.execute("SELECT 1 FROM likes WHERE video_id=? AND user_id=?",
+                     (vid, u["id"])).fetchone():
+            c.execute("DELETE FROM likes WHERE video_id=? AND user_id=?", (vid, u["id"]))
+        else:
+            c.execute("INSERT INTO likes(video_id,user_id) VALUES(?,?)", (vid, u["id"]))
+        return _vcounts(c, vid, u["id"])
+
+
+@app.post("/api/video/{vid}/favorite")
+def fav_video(request: Request, vid: int):
+    guard(request)
+    u = need_user(request)
+    with db() as c:
+        if c.execute("SELECT 1 FROM videos WHERE id=?", (vid,)).fetchone() is None:
+            raise HTTPException(404, "视频不存在")
+        if c.execute("SELECT 1 FROM favorites WHERE video_id=? AND user_id=?",
+                     (vid, u["id"])).fetchone():
+            c.execute("DELETE FROM favorites WHERE video_id=? AND user_id=?", (vid, u["id"]))
+        else:
+            c.execute("INSERT INTO favorites(video_id,user_id) VALUES(?,?)", (vid, u["id"]))
+        return _vcounts(c, vid, u["id"])
+
+
+@app.post("/api/video/{vid}/share")
+def share_video(request: Request, vid: int):
+    guard(request)
+    u = need_user(request)
+    with db() as c:
+        c.execute("UPDATE videos SET shares=COALESCE(shares,0)+1 WHERE id=?", (vid,))
+        return _vcounts(c, vid, u["id"])
+
+
+@app.get("/api/video/{vid}/comments")
+def list_comments(request: Request, vid: int):
+    need_user(request)
+    with db() as c:
+        rows = c.execute(
+            "SELECT c.id, c.body, c.created_at, u.username, u.uid, u.avatar "
+            "FROM comments c LEFT JOIN users u ON u.id=c.user_id "
+            "WHERE c.video_id=? ORDER BY c.id DESC LIMIT 200", (vid,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/video/{vid}/comments")
+def add_comment(request: Request, vid: int, body: str = Form(...)):
+    guard(request)
+    u = need_user(request)
+    body = (body or "").strip()
+    if not body:
+        raise HTTPException(400, "评论不能为空")
+    if len(body) > 300:
+        raise HTTPException(400, "评论最多 300 字")
+    with db() as c:
+        if c.execute("SELECT 1 FROM videos WHERE id=?", (vid,)).fetchone() is None:
+            raise HTTPException(404, "视频不存在")
+        c.execute("INSERT INTO comments(video_id,user_id,body) VALUES(?,?,?)",
+                  (vid, u["id"], body))
+        return _vcounts(c, vid, u["id"])
+
+@app.delete("/api/video/{vid}")
+def del_video(request: Request, vid: int, purge: int = 0):
+    guard(request)
+    u = need_user(request)
+    with db() as c:
+        row = c.execute("SELECT * FROM videos WHERE id=?", (vid,)).fetchone()
+    if not row:
+        raise HTTPException(404, "视频不存在")
+    if row["owner_id"] != u["id"] and not u["is_admin"]:
+        raise HTTPException(403, "只能删自己的视频")
+    if not purge:
+        # 默认只下架：评论、点赞、收藏、文件全部保留
+        with db() as c:
+            c.execute("UPDATE videos SET hidden=1 WHERE id=?", (vid,))
+        return {"ok": True, "hidden": True}
+    if not u["is_admin"]:
+        raise HTTPException(403, "彻底删除仅限管理员")
+    try:
+        (VIDEOS / row["path"]).unlink(missing_ok=True)
+    except Exception:
+        pass
+    if row["cover"]:
+        try:
+            (COVERS / row["cover"]).unlink(missing_ok=True)
+        except Exception:
+            pass
+    with db() as c:
+        for t in ("comments", "likes", "favorites"):
+            c.execute("DELETE FROM " + t + " WHERE video_id=?", (vid,))
+        c.execute("DELETE FROM videos WHERE id=?", (vid,))
+    return {"ok": True, "purged": True}
+
+
+# ---------------------------------------------------------------- 小洛接口
+@app.post("/api/bot/send")
+async def bot_send(request: Request, x_bot_token: str = Header("")):
+    if x_bot_token != bot_token():
+        raise HTTPException(403, "bad token")
+    data = await request.json()
+    room = data.get("room", "xiaoluo")
+    text = (data.get("text") or "").strip()
+    src = data.get("file_path")
+    fid = None
+
+    if src:
+        p = Path(src)
+        if not p.is_file():
+            raise HTTPException(400, "file_path 不存在")
+        size = p.stat().st_size
+        if size > MAX_UPLOAD:
+            raise HTTPException(413, "文件超过 25MB")
+        stored = "%d_%s%s" % (int(time.time()), secrets.token_hex(6), p.suffix[:16])
+        (UPLOADS / stored).write_bytes(p.read_bytes())
+        with db() as c:
+            c.execute("INSERT INTO files(owner_id,name,path,size) VALUES(0,?,?,?)",
+                      (p.name, stored, size))
+            fid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    if not text and not fid:
+        raise HTTPException(400, "空消息")
+    with db() as c:
+        c.execute("INSERT INTO messages(room,user_id,body,file_id) VALUES(?,0,?,?)",
+                  (room, text, fid))
+        mid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+    return {"ok": True, "id": mid, "file_id": fid}
+
+
+# ---------------------------------------------------------------- 密码修改
+@app.post("/api/password")
+def change_password(request: Request, old: str = Form(...), new: str = Form(...)):
+    guard(request)
+    u = need_user(request)
+    if not bcrypt.checkpw(old.encode(), u["pw"].encode()):
+        raise HTTPException(400, "原密码错误")
+    check_password(new)
+    with db() as c:
+        c.execute("UPDATE users SET pw=? WHERE id=?",
+                  (bcrypt.hashpw(new.encode(), bcrypt.gensalt()).decode(), u["id"]))
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 全局搜索
+# 思路来自 build-your-own-x 的 Search Engine 分类：倒排索引 + 权重，
+# 这里直接用 SQLite FTS5 承载（trigram 分词器对中文友好）。
+# 少于 3 个字时 trigram 无法命中，自动退回 LIKE。
+SEARCH_TABLES = [
+    ("msg_fts", "messages", "body"),
+    ("vid_fts", "videos", "title, description, series"),
+    ("cmt_fts", "comments", "body"),
+]
+_triggers = []
+
+
+def init_search():
+    with db() as c:
+        for name, table, cols in SEARCH_TABLES:
+            created = False
+            for tok in ("trigram", "unicode61"):
+                try:
+                    c.execute(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS %s USING fts5(%s, content='%s', content_rowid='id', tokenize='%s')"
+                        % (name, cols, table, tok)
+                    )
+                    created = True
+                    break
+                except Exception:
+                    continue
+            if not created:
+                continue
+            col_list = [x.strip() for x in cols.split(",")]
+            col_sql = ", ".join(col_list)
+            new_vals = ", ".join("new." + x for x in col_list)
+            old_vals = ", ".join("old." + x for x in col_list)
+            # 外部内容表的标准触发器写法：
+            #   删除/更新必须先往索引里写一条 ('delete', old.id, old列值)，
+            #   再插入新行。否则 FTS 记不住被删的原文，会留下幽灵条目。
+            c.execute("DROP TRIGGER IF EXISTS %s_ai" % name)
+            c.execute("DROP TRIGGER IF EXISTS %s_ad" % name)
+            c.execute("DROP TRIGGER IF EXISTS %s_au" % name)
+            c.execute(
+                "CREATE TRIGGER %s_ai AFTER INSERT ON %s BEGIN "
+                "INSERT INTO %s(rowid, %s) VALUES (new.id, %s); END"
+                % (name, table, name, col_sql, new_vals)
+            )
+            c.execute(
+                "CREATE TRIGGER %s_ad AFTER DELETE ON %s BEGIN "
+                "INSERT INTO %s(%s, rowid, %s) VALUES ('delete', old.id, %s); END"
+                % (name, table, name, name, col_sql, old_vals)
+            )
+            c.execute(
+                "CREATE TRIGGER %s_au AFTER UPDATE ON %s BEGIN "
+                "INSERT INTO %s(%s, rowid, %s) VALUES ('delete', old.id, %s); "
+                "INSERT INTO %s(rowid, %s) VALUES (new.id, %s); END"
+                % (name, table, name, name, col_sql, old_vals, name, col_sql, new_vals)
+            )
+            try:
+                c.execute("INSERT INTO %s(%s) VALUES('rebuild')" % (name, name))
+            except Exception:
+                pass
+
+
+def _like(q):
+    return "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+# ---------------------------------------------------------------- 全局搜索
+# 思路来自 build-your-own-x 的 Search Engine 分类：
+# ① 倒排索引（SQLite FTS5）② 字段权重（标题 > 剧名 > 简介 > 评论）
+# ③ 查询扩展（同义词）④ 命中类型加权。
+SYNONYMS = {
+    "视频": ["短片", "影片", "片子", "录像"],
+    "电影": ["影片", "片子"],
+    "歌": ["音乐", "歌曲"],
+    "图片": ["照片", "相片"],
+    "好看": ["漂亮"],
+    "帅": ["帅的", "帅帅"],
+}
+KIND_BASE = {"video": 100, "msg": 55, "comment": 25}
+SYNONYM_PENALTY = 0.6
+
+
+def _term_rows(c, term):
+    """返回该词在 消息/视频/评论 三处的原始命中。"""
+    rows = {"msg": [], "video": [], "comment": []}
+    if len(term) >= 3:
+        match = '"' + term.replace('"', '""') + '"'
+        try:
+            rows["msg"] = c.execute(
+                "SELECT m.id, m.room, m.body, m.created_at, u.username, u.uid "
+                "FROM msg_fts f JOIN messages m ON m.id=f.rowid "
+                "LEFT JOIN users u ON u.id=m.user_id "
+                "WHERE msg_fts MATCH ? ORDER BY m.id DESC LIMIT 120", (match,)).fetchall()
+        except Exception:
+            pass
+        try:
+            rows["video"] = c.execute(
+                "SELECT v.id, v.title, v.description, v.series, v.episode, v.category, "
+                "v.duration, u.username FROM vid_fts f JOIN videos v ON v.id=f.rowid "
+                "LEFT JOIN users u ON u.id=v.owner_id "
+                "WHERE vid_fts MATCH ? AND v.hidden=0 ORDER BY v.id DESC LIMIT 60",
+                (match,)).fetchall()
+        except Exception:
+            pass
+        try:
+            rows["comment"] = c.execute(
+                "SELECT cm.id, cm.body, cm.created_at, cm.video_id, v.title, u.username "
+                "FROM cmt_fts f JOIN comments cm ON cm.id=f.rowid "
+                "JOIN videos v ON v.id=cm.video_id LEFT JOIN users u ON u.id=cm.user_id "
+                "WHERE cmt_fts MATCH ? ORDER BY cm.id DESC LIMIT 60", (match,)).fetchall()
+        except Exception:
+            pass
+    else:
+        like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        rows["msg"] = c.execute(
+            "SELECT m.id, m.room, m.body, m.created_at, u.username, u.uid "
+            "FROM messages m LEFT JOIN users u ON u.id=m.user_id "
+            "WHERE m.body LIKE ? ESCAPE '\\' ORDER BY m.id DESC LIMIT 120",
+            (like,)).fetchall()
+        rows["video"] = c.execute(
+            "SELECT v.id, v.title, v.description, v.series, v.episode, v.category, "
+            "v.duration, u.username FROM videos v LEFT JOIN users u ON u.id=v.owner_id "
+            "WHERE v.hidden=0 AND (v.title LIKE ? ESCAPE '\\' OR v.description LIKE ? ESCAPE '\\' "
+            "OR v.series LIKE ? ESCAPE '\\') ORDER BY v.id DESC LIMIT 60",
+            (like, like, like)).fetchall()
+        rows["comment"] = c.execute(
+            "SELECT cm.id, cm.body, cm.created_at, cm.video_id, v.title, u.username "
+            "FROM comments cm JOIN videos v ON v.id=cm.video_id "
+            "LEFT JOIN users u ON u.id=cm.user_id WHERE cm.body LIKE ? ESCAPE '\\' "
+            "ORDER BY cm.id DESC LIMIT 60", (like,)).fetchall()
+    return rows
+
+
+@app.get("/api/search")
+def api_search(request: Request, q: str = "", limit: int = 30):
+    u = need_user(request)
+    q = (q or "").strip()[:50]
+    if not q:
+        return {"q": "", "count": 0, "results": []}
+    limit = max(1, min(limit, 100))
+
+    terms = [(q, 1.0)]
+    for w in SYNONYMS.get(q, []):
+        if w and w != q:
+            terms.append((w, SYNONYM_PENALTY))
+
+    seen = {}
+    with db() as c:
+        for term, factor in terms:
+            rows = _term_rows(c, term)
+            for r in rows["msg"]:
+                if not _can_see(u, r["room"]):
+                    continue
+                key = ("msg", r["id"])
+                if key in seen:
+                    continue
+                seen[key] = {
+                    "type": "msg", "id": r["id"], "room": r["room"],
+                    "title": r["username"] or "?", "who": r["username"] or "?",
+                    "text": (r["body"] or "")[:160],
+                    "at": r["created_at"],
+                    "score": KIND_BASE["msg"] * factor,
+                }
+            for r in rows["video"]:
+                if not (_can_see(u, "xiaoluo") or u["perm_vv"] == 1):
+                    continue
+                key = ("video", r["id"])
+                if key in seen:
+                    continue
+                title, series, desc = r["title"] or "", r["series"] or "", r["description"] or ""
+                if term in title:
+                    pos = KIND_BASE["video"]
+                elif series and term in series:
+                    pos = KIND_BASE["video"] * 0.85
+                else:
+                    pos = KIND_BASE["video"] * 0.45
+                seen[key] = {
+                    "type": "video", "id": r["id"], "title": title or "无标题",
+                    "series": series, "episode": r["episode"] or 1,
+                    "category": r["category"] or "short", "who": r["username"] or "?",
+                    "text": desc[:160], "at": "",
+                    "score": pos * factor,
+                }
+            for r in rows["comment"]:
+                key = ("comment", r["id"])
+                if key in seen:
+                    continue
+                seen[key] = {
+                    "type": "comment", "id": r["id"], "vid": r["video_id"],
+                    "title": r["title"] or "无标题", "who": r["username"] or "?",
+                    "text": (r["body"] or "")[:160], "at": r["created_at"],
+                    "score": KIND_BASE["comment"] * factor,
+                }
+        try:
+            c.execute("INSERT INTO search_log(user_id,q,hits) VALUES(?,?,?)",
+                      (u["id"], q, len(seen)))
+        except Exception:
+            pass
+
+    out = sorted(seen.values(), key=lambda x: (-x["score"], x["type"], -x["id"]))
+    out = out[:limit]
+    for x in out:
+        x.pop("score", None)
+    return {"q": q, "count": len(out), "expanded": [w for w, _ in terms], "results": out}
+
+
+import migrations
+
+init_db()
+migrations.up()
+init_search()
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8100)

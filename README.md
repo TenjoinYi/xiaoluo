@@ -64,7 +64,26 @@ VAD 情绪状态持久化 + 自动衰减 + 情绪感染。逻辑完整。
 ### 世界书 (`world_book.py`)
 根据上下文注入人格设定。逻辑完整。
 
----
+### 小洛站 (`webapp/`)
+
+一个自带的小型社区站：聊天室 + 短视频 + 长剧集播放，FastAPI + SQLite，零前端构建（单文件 `index.html`）。
+
+- 邀请码注册、UID 递增、每用户独立权限位（看视频 / 发弹幕 / 下载 / 上传）与限流
+- 视频上传走 HTTP Range，断点续播；按「短视频 / 推荐 / 电视剧 / 电影 / 动漫 / 其他」分区，同剧名自动归并成剧集
+- 全文搜索：SQLite FTS5（`trigram` 分词）+ 字段加权（标题 > 剧名 > 简介），中英文同义词扩展，<3 字自动回退 LIKE
+- `migrations.py`：带版本号的 schema 迁移，幂等 DDL，`status / up` 两个命令
+- 启动：`XIAOLUO_ADMIN_PW=你的密码 python3 -m uvicorn app:app --port 8100`
+
+### 策略回归测试 (`eval/`)
+
+把小洛"什么时候该主动关心"的阈值钉成用例，不调用任何 LLM、零 token 成本：
+
+```bash
+python3 eval/runner.py          # 15/15 passed
+python3 eval/runner.py --json   # 机器可读，退出码 0/1，可接 CI
+```
+
+覆盖静默时段（23–8 点）、48–72 小时沉默窗口、通道健康度、问候冷却、双触发排序等边界。
 
 ## 技术栈
 

@@ -92,6 +92,30 @@ AI 的情绪会自然变化：
 
 ---
 
+## 🌐 自建站点与评测
+
+仓库里多了两块能直接跑的东西：
+
+### `webapp/` — 小洛站
+
+FastAPI + SQLite 的小社区站，单文件前端（`index.html`），无需构建。
+
+- 邀请码注册、UID 递增、按用户控制权限位与速率
+- 视频上传 / Range 断点续播 / 分区（短视频·推荐·电视剧·电影·动漫）
+- 全文搜索：FTS5 `trigram` + 字段加权 + 同义词扩展，<3 字回退 LIKE
+- `migrations.py` 管 schema 版本，幂等迁移
+- 启动：`XIAOLUO_ADMIN_PW=你的密码 python3 -m uvicorn app:app --port 8100`
+
+### `eval/` — 策略回归测试
+
+把"该不该主动关心"的规则钉成 15 条用例，不调 LLM：
+
+```bash
+python3 eval/runner.py     # 15/15 通过
+```
+
+---
+
 ## 🛠️ 技术栈
 
 | 层级 | 技术 |

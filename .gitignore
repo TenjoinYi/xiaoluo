@@ -80,3 +80,9 @@ logs/
 .qqmusic_cookie
 .music_cache.json
 *.enc
+
+# 小洛站运行时数据
+webapp/data/
+*.db
+__pycache__/
+*.bak-*

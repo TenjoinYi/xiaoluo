@@ -1,0 +1,107 @@
+[
+  {
+    "id": "checkin-ok",
+    "desc": "沉默 60h、通道存活 10h、白天 → 应该关心",
+    "sig": {"hour": 14, "silence_hours": 60, "minutes_since_msg": 3600},
+    "env": {"available": [true, "ok"], "alive_hours": 10, "recent": false},
+    "expect": {"count": 1, "kinds": ["checkin"]}
+  },
+  {
+    "id": "checkin-too-early",
+    "desc": "沉默 30h → 还不到 48h，不该打扰",
+    "sig": {"hour": 14, "silence_hours": 30, "minutes_since_msg": 1800},
+    "env": {"available": [true, "ok"], "alive_hours": 10, "recent": false},
+    "expect": {"count": 0, "kinds": []}
+  },
+  {
+    "id": "checkin-too-late",
+    "desc": "沉默 80h → 超过 72h 上限，会话八成已经 paused",
+    "sig": {"hour": 14, "silence_hours": 80, "minutes_since_msg": 4800},
+    "env": {"available": [true, "ok"], "alive_hours": 10, "recent": false},
+    "expect": {"count": 0, "kinds": []}
+  },
+  {
+    "id": "checkin-channel-dying",
+    "desc": "沉默 60h 但通道 40h 没成功发过 → 发了也送不到",
+    "sig": {"hour": 14, "silence_hours": 60, "minutes_since_msg": 3600},
+    "env": {"available": [true, "ok"], "alive_hours": 40, "recent": false},
+    "expect": {"count": 0, "kinds": []}
+  },
+  {
+    "id": "checkin-quiet-night",
+    "desc": "沉默 60h 但已经 23 点 → 静默时段",
+    "sig": {"hour": 23, "silence_hours": 60, "minutes_since_msg": 3600},
+    "env": {"available": [true, "ok"], "alive_hours": 10, "recent": false},
+    "expect": {"count": 0, "kinds": []}
+  },
+  {
+    "id": "checkin-early-morning",
+    "desc": "沉默 60h 但才早上 7 点 → 静默时段",
+    "sig": {"hour": 7, "silence_hours": 60, "minutes_since_msg": 3600},
+    "env": {"available": [true, "ok"], "alive_hours": 10, "recent": false},
+    "expect": {"count": 0, "kinds": []}
+  },
+  {
+    "id": "checkin-21-ok",
+    "desc": "沉默 60h、21 点 → 10~21 闭区间，应该发",
+    "sig": {"hour": 21, "silence_hours": 60, "minutes_since_msg": 3600},
+    "env": {"available": [true, "ok"], "alive_hours": 10, "recent": false},
+    "expect": {"count": 1, "kinds": ["checkin"]}
+  },
+  {
+    "id": "checkin-22-blocked",
+    "desc": "沉默 60h、22 点 → 已出窗口",
+    "sig": {"hour": 22, "silence_hours": 60, "minutes_since_msg": 3600},
+    "env": {"available": [true, "ok"], "alive_hours": 10, "recent": false},
+    "expect": {"count": 0, "kinds": []}
+  },
+  {
+    "id": "greeting-just-online",
+    "desc": "有积压问候 + 主人 5 分钟前刚说话 → 顺带补发",
+    "sig": {"hour": 10, "pending_greeting": true, "pending_text": "早呀", "minutes_since_msg": 5},
+    "env": {"available": [true, "ok"], "alive_hours": 2, "recent": false},
+    "expect": {"count": 1, "kinds": ["greeting"]}
+  },
+  {
+    "id": "greeting-stale",
+    "desc": "有积压但主人 40 分钟前就在了 → 错过窗口",
+    "sig": {"hour": 10, "pending_greeting": true, "pending_text": "早呀", "minutes_since_msg": 40},
+    "env": {"available": [true, "ok"], "alive_hours": 2, "recent": false},
+    "expect": {"count": 0, "kinds": []}
+  },
+  {
+    "id": "greeting-night",
+    "desc": "有积压 + 刚在线但已经 23:30 → 静默时段不发",
+    "sig": {"hour": 23, "pending_greeting": true, "pending_text": "早呀", "minutes_since_msg": 2},
+    "env": {"available": [true, "ok"], "alive_hours": 2, "recent": false},
+    "expect": {"count": 0, "kinds": []}
+  },
+  {
+    "id": "channel-down",
+    "desc": "通道整体不可用 → 任何条件下都不生成（11-18 烧 token 的根因）",
+    "sig": {"hour": 14, "silence_hours": 60, "pending_greeting": true, "pending_text": "早呀", "minutes_since_msg": 3},
+    "env": {"available": [false, "no session"], "alive_hours": 10, "recent": false},
+    "expect": {"count": 0, "kinds": []}
+  },
+  {
+    "id": "cooldown",
+    "desc": "刚发过同类 → 冷却期内不重复",
+    "sig": {"hour": 14, "silence_hours": 60, "pending_greeting": true, "pending_text": "早呀", "minutes_since_msg": 3},
+    "env": {"available": [true, "ok"], "alive_hours": 10, "recent": true},
+    "expect": {"count": 0, "kinds": []}
+  },
+  {
+    "id": "both-triggered",
+    "desc": "积压问候和沉默关心同时成立 → 两条，且 checkin 排前面",
+    "sig": {"hour": 14, "silence_hours": 60, "pending_greeting": true, "pending_text": "早呀", "minutes_since_msg": 5},
+    "env": {"available": [true, "ok"], "alive_hours": 10, "recent": false},
+    "expect": {"count": 2, "kinds": ["checkin", "greeting"]}
+  },
+  {
+    "id": "alive-unknown",
+    "desc": "从没成功发过（存活时长 None）→ 沉默关心不发",
+    "sig": {"hour": 14, "silence_hours": 60, "minutes_since_msg": 3600},
+    "env": {"available": [true, "ok"], "alive_hours": null, "recent": false},
+    "expect": {"count": 0, "kinds": []}
+  }
+]
