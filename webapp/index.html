@@ -521,6 +521,8 @@ pre.code{background:var(--surface);border:1px solid var(--line-soft);border-radi
 </div><script>
 
 let me=null, room='lobby', lastId=0, timer=null, pendingFile=null, rooms=[], view='chat', feedObs=null;
+let polling=false;        // 防止上一轮还没回来就再发一轮（会重复渲染）
+let renderedIds=new Set(); // 已渲染过的消息 id，兜底去重
 
 const api=async(path,opt={})=>{
   const r=await fetch(path,{credentials:'same-origin',...opt,
@@ -574,7 +576,7 @@ function renderRooms(){
 }
 
 function selectRoom(id){
-  room=id; lastId=0; view='chat';
+  room=id; lastId=0; renderedIds.clear(); view='chat';
   document.body.classList.remove('feedmode');
   document.getElementById('feed').style.display='none';
   if(feedObs){ feedObs.disconnect(); }
@@ -590,6 +592,8 @@ function selectRoom(id){
 }
 
 async function poll(){
+  if(polling) return;
+  polling=true;
   try{
     const list=await api(`/api/messages?room=${room}&since=${lastId}`);
     document.getElementById('status').textContent='在线';
@@ -598,6 +602,8 @@ async function poll(){
       const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<80;
       list.forEach(m=>{
         lastId=Math.max(lastId,m.id);
+        if(renderedIds.has(m.id)) return;   // 同一条只渲染一次
+        renderedIds.add(m.id);
         const d=document.createElement('div');
         d.className='msg'+(m.user_id===null||m.user_id===0?' sys':'')+(me&&m.user_id===me.id?' mine':'');
         const who=m.user_id===0||m.user_id===null?'小洛':(m.username||'?');
@@ -613,6 +619,7 @@ async function poll(){
       if(atBottom) box.scrollTop=box.scrollHeight;
     }
   }catch(e){ document.getElementById('status').textContent='离线'; }
+  finally{ polling=false; }
 }
 
 async function send(){
