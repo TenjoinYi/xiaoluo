@@ -1955,6 +1955,35 @@ def media_play(request: Request, mid: str, line: int = 0, ep: int = 0):
             "episode": d.get("episode") or "", "total": d.get("total") or 0}
 
 
+
+# ---- 分片缓存（LRU，60MB 上限）----
+import collections as _collections
+
+_SEG_CACHE = _collections.OrderedDict()
+_SEG_CACHE_BYTES = 0
+_SEG_CACHE_MAX = 60 * 1024 * 1024
+
+
+def _seg_get(k):
+    item = _SEG_CACHE.get(k)
+    if item:
+        _SEG_CACHE.move_to_end(k)
+    return item
+
+
+def _seg_put(k, ctype, body):
+    global _SEG_CACHE_BYTES
+    if len(body) > 8 * 1024 * 1024:
+        return
+    old = _SEG_CACHE.get(k)
+    if old:
+        _SEG_CACHE_BYTES -= len(old[1])
+    _SEG_CACHE[k] = (ctype, body)
+    _SEG_CACHE_BYTES += len(body)
+    while _SEG_CACHE_BYTES > _SEG_CACHE_MAX and _SEG_CACHE:
+        _, (_, b) = _SEG_CACHE.popitem(last=False)
+        _SEG_CACHE_BYTES -= len(b)
+
 @app.get("/api/media/hls")
 def media_hls(request: Request, u: str = "", r: str = ""):
     need_user(request)
@@ -1962,13 +1991,20 @@ def media_hls(request: Request, u: str = "", r: str = ""):
         raise HTTPException(400, "缺少参数")
     q = "u=" + urllib.parse.quote(u, safe="") + ("&r=" + urllib.parse.quote(r, safe="") if r else "")
     url = MEDIA_API_BASE.rstrip("/") + "/api/hls?" + q
-    req = urllib.request.Request(url, headers={"User-Agent": "xiaoluo-web/1.0"})
-    try:
-        resp = urllib.request.urlopen(req, timeout=30)
-        body = resp.read()
-        ctype = resp.headers.get("Content-Type", "application/octet-stream")
-    except Exception as e:
-        raise HTTPException(502, "上游拉流失败：%s" % e)
+    cache_key = urllib.parse.quote(u, safe="")
+    hit = _seg_get(cache_key)
+    if hit:
+        ctype, body = hit
+    else:
+        req = urllib.request.Request(url, headers={"User-Agent": "xiaoluo-web/1.0"})
+        try:
+            resp = urllib.request.urlopen(req, timeout=30)
+            body = resp.read()
+            ctype = resp.headers.get("Content-Type", "application/octet-stream")
+        except Exception as e:
+            raise HTTPException(502, "上游拉流失败：%s" % e)
+        if "mpegurl" not in ctype and body[:7] != b"#EXTM3U":
+            _seg_put(cache_key, ctype, body)
     if "mpegurl" in ctype or body[:7] == b"#EXTM3U":
         text = body.decode("utf-8", "replace")
         text = text.replace("/api/hls?", "/api/media/hls?")
