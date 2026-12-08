@@ -12,8 +12,11 @@
 import os
 import re
 import secrets
+import json
+import queue
 import sqlite3
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -181,9 +184,30 @@ def init_db():
             c.execute("ALTER TABLE videos ADD COLUMN category TEXT DEFAULT 'short'")
         for col, ddl in (("description", "ALTER TABLE videos ADD COLUMN description TEXT DEFAULT ''"),
                          ("series", "ALTER TABLE videos ADD COLUMN series TEXT DEFAULT ''"),
-                         ("episode", "ALTER TABLE videos ADD COLUMN episode INTEGER DEFAULT 1")):
+                         ("episode", "ALTER TABLE videos ADD COLUMN episode INTEGER DEFAULT 1"),
+                         ("series_id", "ALTER TABLE videos ADD COLUMN series_id INTEGER")):
             if col not in vcols:
                 c.execute(ddl)
+
+    with db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS share_tokens(
+                token TEXT PRIMARY KEY,
+                video_id INTEGER NOT NULL,
+                owner_id INTEGER,
+                uses INTEGER DEFAULT 0,
+                expires_at TEXT,
+                created_at TEXT DEFAULT (datetime('now','localtime'))
+            )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS uploads(
+                uid TEXT PRIMARY KEY,
+                owner_id INTEGER NOT NULL,
+                filename TEXT,
+                size INTEGER,
+                chunks INTEGER,
+                received INTEGER DEFAULT 0,
+                meta TEXT,
+                created_at TEXT DEFAULT (datetime('now','localtime'))
+            )""")
 
     # 迁移老库：补列
     with db() as c:
@@ -210,16 +234,19 @@ def init_db():
             # 清掉旧的占位 admin（它没有任何聊天内容）
             c.execute("DELETE FROM users WHERE username='admin'")
             c.execute("DELETE FROM sessions")
-            for name, pw, uid in (("孤独长逸", "wbs18764651108", "00000000"),
-                                  ("小洛", "123456", "00000001")):
+            # 密码优先取环境变量；没有就随机生成，写进 ADMIN_PW_FILE（0600）
+            seed_pw = os.environ.get("XIAOLUO_SEED_PW") or secrets.token_urlsafe(9)
+            xiaoluo_pw = os.environ.get("XIAOLUO_SEED_PW_XIAOLUO") or secrets.token_urlsafe(9)
+            for name, pw, uid in (("孤独长逸", seed_pw, "00000000"),
+                                  ("小洛", xiaoluo_pw, "00000001")):
                 c.execute(
                     "INSERT OR IGNORE INTO users(username,uid,pw,is_admin) "
                     "VALUES(?,?,?,1)",
                     (name, uid, bcrypt.hashpw(pw.encode(),
                                               bcrypt.gensalt()).decode()))
             ADMIN_PW_FILE.write_text(
-                "孤独长逸 / wbs18764651108  (uid 00000000, 管理员)\n"
-                "小洛     / 123456           (uid 00000001, 管理员)\n",
+                "孤独长逸 / %s  (uid 00000000, 管理员)\n"
+                "小洛     / %s  (uid 00000001, 管理员)\n" % (seed_pw, xiaoluo_pw),
                 encoding="utf-8")
             ADMIN_PW_FILE.chmod(0o600)
 
@@ -329,6 +356,13 @@ def index():
 ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="24" fill="#0A84FF"/><text x="50" y="68" font-size="58" text-anchor="middle" fill="white" font-family="PingFang SC,Noto Sans CJK SC,Source Han Sans SC,sans-serif">洛</text></svg>'
 
 
+@app.get("/app.js")
+def app_js():
+    f = BASE / "static" / "app.js"
+    return FileResponse(f, media_type="application/javascript",
+                        headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/manifest.json")
 def pwa_manifest():
     return JSONResponse({
@@ -376,7 +410,7 @@ def welcome():
 # 安全响应头 + 登录限速 + 文件可见性白名单。
 CSP = ("default-src 'self'; img-src 'self' data: blob:; "
        "media-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
-       "script-src 'self' 'unsafe-inline'; connect-src 'self'; "
+       "script-src 'self'; connect-src 'self'; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 LOGIN_WINDOW = 600        # 10 分钟窗口
@@ -520,6 +554,66 @@ def logout(request: Request, response: Response):
 
 
 # ---------------------------------------------------------------- 聊天
+# ---------------------------------------------------------------- SSE 推送
+_SSE_LOCK = threading.Lock()
+_SSE_CLIENTS = {}          # Queue -> user_id
+
+
+def sse_publish(room: str, payload: dict):
+    """把新消息推给所有在线端；队列满了就丢这一条（前端还有兜底轮询）。"""
+    with _SSE_LOCK:
+        clients = list(_SSE_CLIENTS.keys())
+    for q in clients:
+        try:
+            q.put_nowait({"room": room, "msg": payload})
+        except Exception:
+            pass
+
+
+def _msg_row(c, mid: int):
+    r = c.execute("""
+        SELECT m.id, m.user_id, m.body, m.file_id, m.created_at, u.username,
+               u.uid, u.avatar,
+               f.name AS file_name, f.size AS file_size
+        FROM messages m
+        LEFT JOIN users u ON u.id=m.user_id
+        LEFT JOIN files f ON f.id=m.file_id
+        WHERE m.id=?
+    """, (mid,)).fetchone()
+    return dict(r) if r else {}
+
+
+@app.get("/api/events")
+def sse_events(request: Request):
+    """text/event-stream 长连接：有新消息推一行，20 秒没动静发个心跳。"""
+    u = need_user(request)
+
+    def gen():
+        q = queue.Queue(maxsize=200)
+        with _SSE_LOCK:
+            _SSE_CLIENTS[q] = u["id"]
+        try:
+            yield "retry: 3000\n\n"
+            while True:
+                try:
+                    item = q.get(timeout=20)
+                except queue.Empty:
+                    yield ": ping %d\n\n" % int(time.time())
+                    continue
+                if not _can_see(u, item["room"]):
+                    continue
+                yield "event: message\ndata: %s\n\n" % json.dumps(
+                    item, ensure_ascii=False)
+        finally:
+            with _SSE_LOCK:
+                _SSE_CLIENTS.pop(q, None)
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                 "Connection": "keep-alive"})
+
+
 @app.get("/api/rooms")
 def rooms(request: Request):
     u = need_user(request)
@@ -576,6 +670,8 @@ def post_message(request: Request, room: str = Form("lobby"),
         c.execute("INSERT INTO messages(room,user_id,body,file_id) VALUES(?,?,?,?)",
                   (room, u["id"], body, file_id or None))
         mid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        payload = _msg_row(c, mid)
+    sse_publish(room, payload)
     return {"ok": True, "id": mid}
 
 
@@ -917,6 +1013,12 @@ async def upload_video(request: Request, title: str = Form(""),
             if _ul:
                 time.sleep(len(chunk) / _ul)
 
+    return _finalize_video(u, dest, stored, size, title, category, series,
+                           episode, description)
+
+
+def _finalize_video(u, dest, stored, size, title, category, series, episode, description):
+    """落库 + 抽封面 + 读时长。整传和分片传共用。"""
     duration = None
     cover_name = stored.rsplit(".", 1)[0] + ".jpg"
     cover_path = COVERS / cover_name
@@ -936,15 +1038,131 @@ async def upload_video(request: Request, title: str = Form(""),
     except Exception:
         pass
 
+    s_title = (series or "").strip()[:60]
     with db() as c:
+        series_id = None
+        if s_title:
+            c.execute("INSERT OR IGNORE INTO series(title,category) VALUES(?,?)",
+                      (s_title, category))
+            row = c.execute("SELECT id FROM series WHERE title=? AND category=?",
+                            (s_title, category)).fetchone()
+            series_id = row["id"] if row else None
         c.execute("INSERT INTO videos(owner_id,title,path,cover,size,duration,"
-                  "category,series,episode,description) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                  "category,series,series_id,episode,description) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                   (u["id"], (title or "").strip()[:60], stored,
                    cover_name if cover_path.exists() else None, size, duration,
-                   category, (series or "").strip()[:60], max(1, int(episode)),
+                   category, s_title, series_id, max(1, int(episode)),
                    (description or "").strip()[:500]))
         vid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
     return {"ok": True, "id": vid, "size": size, "duration": duration}
+
+
+UPLOAD_DIR = DATA / "tmp_uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_CHUNK = 4 << 20       # 4MB 一片
+UPLOAD_TTL_HOURS = 6
+
+
+@app.post("/api/upload/init")
+def upload_init(request: Request, filename: str = Form(""), size: int = Form(0),
+                chunks: int = Form(0), title: str = Form(""),
+                category: str = Form("short"), series: str = Form(""),
+                episode: int = Form(1), description: str = Form("")):
+    guard(request)
+    u = need_user(request)
+    _require(u, "perm_video")
+    if category not in CATS:
+        category = "short"
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext not in VIDEO_EXTS:
+        raise HTTPException(400, "只支持 mp4 / mov / m4v / webm / mkv")
+    if not (0 < size <= MAX_VIDEO):
+        raise HTTPException(413, "单个视频不能超过 100MB")
+    if not (0 < chunks <= 2000):
+        raise HTTPException(400, "分片数不对")
+    with db() as c:
+        used = c.execute("SELECT COALESCE(SUM(size),0) FROM videos").fetchone()[0]
+        if used >= MAX_VIDEO_TOTAL:
+            raise HTTPException(413, "站点视频空间已满")
+        # 顺手清理过期会话
+        for old in c.execute("SELECT uid FROM uploads WHERE created_at < "
+                             "datetime('now','localtime',?)",
+                             ("-%d hours" % UPLOAD_TTL_HOURS,)).fetchall():
+            (UPLOAD_DIR / (old["uid"] + ".part")).unlink(missing_ok=True)
+        c.execute("DELETE FROM uploads WHERE created_at < datetime('now','localtime',?)",
+                  ("-%d hours" % UPLOAD_TTL_HOURS,))
+        uid = secrets.token_hex(12)
+        c.execute("INSERT INTO uploads(uid,owner_id,filename,size,chunks,meta) "
+                  "VALUES(?,?,?,?,?,?)",
+                  (uid, u["id"], os.path.basename(filename)[:120], size, chunks,
+                   json.dumps({"title": title, "category": category,
+                               "series": series, "episode": int(episode),
+                               "description": description}, ensure_ascii=False)))
+    return {"ok": True, "uid": uid, "chunk": UPLOAD_CHUNK}
+
+
+@app.post("/api/upload/chunk")
+async def upload_chunk(request: Request, uid: str = Form(...), index: int = Form(...),
+                       file: UploadFile = File(...)):
+    guard(request)
+    u = need_user(request)
+    with db() as c:
+        row = c.execute("SELECT * FROM uploads WHERE uid=?", (uid,)).fetchone()
+    if row is None or row["owner_id"] != u["id"]:
+        raise HTTPException(404, "上传会话不存在")
+    if not (0 <= index < row["chunks"]):
+        raise HTTPException(400, "分片序号越界")
+    data = await file.read(UPLOAD_CHUNK + 65536)
+    if not data:
+        raise HTTPException(400, "空分片")
+    if len(data) > UPLOAD_CHUNK:
+        raise HTTPException(413, "分片过大")
+    part = UPLOAD_DIR / (uid + ".part")
+    with open(part, "r+b" if part.exists() else "wb") as f:
+        f.seek(index * UPLOAD_CHUNK)
+        f.write(data)
+    with db() as c:
+        c.execute("UPDATE uploads SET received=MAX(received,?) WHERE uid=?",
+                  (index + 1, uid))
+    return {"ok": True, "index": index}
+
+
+@app.post("/api/upload/finish")
+def upload_finish(request: Request, uid: str = Form(...)):
+    guard(request)
+    u = need_user(request)
+    with db() as c:
+        row = c.execute("SELECT * FROM uploads WHERE uid=?", (uid,)).fetchone()
+    if row is None or row["owner_id"] != u["id"]:
+        raise HTTPException(404, "上传会话不存在")
+    part = UPLOAD_DIR / (uid + ".part")
+    if not part.exists() or part.stat().st_size < row["size"]:
+        raise HTTPException(400, "还没传完")
+    meta = json.loads(row["meta"] or "{}")
+    ext = os.path.splitext(row["filename"])[1].lower()
+    stored = "%d_%s%s" % (int(time.time()), secrets.token_hex(6), ext)
+    dest = VIDEOS / stored
+    size = part.stat().st_size
+    os.replace(part, dest)
+    with db() as c:
+        c.execute("DELETE FROM uploads WHERE uid=?", (uid,))
+    return _finalize_video(u, dest, stored, size, meta.get("title", ""),
+                           meta.get("category", "short"), meta.get("series", ""),
+                           meta.get("episode", 1), meta.get("description", ""))
+
+
+@app.get("/api/upload/status/{uid}")
+def upload_status(request: Request, uid: str):
+    u = need_user(request)
+    with db() as c:
+        row = c.execute("SELECT * FROM uploads WHERE uid=?", (uid,)).fetchone()
+    if row is None or row["owner_id"] != u["id"]:
+        raise HTTPException(404, "上传会话不存在")
+    part = UPLOAD_DIR / (uid + ".part")
+    return {"ok": True, "received": row["received"], "chunks": row["chunks"],
+            "size": row["size"],
+            "have": part.stat().st_size if part.exists() else 0,
+            "chunk": UPLOAD_CHUNK}
 
 
 @app.get("/api/shelf")
@@ -953,7 +1171,7 @@ def shelf(request: Request, cat: str = "tv"):
     _require(u, "perm_vv")
     with db() as c:
         rows = c.execute(
-            "SELECT v.id, v.title, v.series, v.episode, v.duration, v.category, "
+            "SELECT v.id, v.title, v.series, v.series_id, v.episode, v.duration, v.category, "
             "       (v.cover IS NOT NULL) AS has_cover, u.username "
             "FROM videos v LEFT JOIN users u ON u.id=v.owner_id "
             "WHERE v.hidden=0 AND v.category=? ORDER BY v.series DESC, v.episode, v.id",
@@ -961,7 +1179,7 @@ def shelf(request: Request, cat: str = "tv"):
     groups = {}
     out = []
     for r in rows:
-        key = (r["series"] or "") or ("#%d" % r["id"])
+        key = ("s%d" % r["series_id"]) if r["series_id"] else ((r["series"] or "") or ("#%d" % r["id"]))
         g = groups.get(key)
         if g is None:
             g = dict(r)
@@ -986,7 +1204,11 @@ def video_info(request: Request, vid: int):
         if not v:
             raise HTTPException(404, "视频不存在")
         eps = []
-        if v["series"]:
+        if v["series_id"]:
+            eps = [dict(e) for e in c.execute(
+                "SELECT id,title,episode,duration FROM videos WHERE hidden=0 AND series_id=? "
+                "ORDER BY episode, id", (v["series_id"],)).fetchall()]
+        elif v["series"]:
             eps = [dict(e) for e in c.execute(
                 "SELECT id,title,episode,duration FROM videos WHERE hidden=0 AND series=? "
                 "ORDER BY episode, id", (v["series"],)).fetchall()]
@@ -1113,8 +1335,114 @@ def share_video(request: Request, vid: int):
     guard(request)
     u = need_user(request)
     with db() as c:
+        if c.execute("SELECT 1 FROM videos WHERE id=? AND hidden=0", (vid,)).fetchone() is None:
+            raise HTTPException(404, "视频不存在")
         c.execute("UPDATE videos SET shares=COALESCE(shares,0)+1 WHERE id=?", (vid,))
-        return _vcounts(c, vid, u["id"])
+        token = secrets.token_urlsafe(12)
+        c.execute("INSERT INTO share_tokens(token,video_id,owner_id,expires_at) "
+                  "VALUES(?,?,?,datetime('now','localtime','+7 days'))",
+                  (token, vid, u["id"]))
+        out = _vcounts(c, vid, u["id"])
+    base = str(request.base_url).rstrip("/")
+    out["token"] = token
+    out["url"] = base + "/s/" + token
+    out["expires"] = "7 天，打开一次即失效"
+    return out
+
+
+@app.get("/s/{token}", response_class=HTMLResponse)
+def share_page(request: Request, token: str):
+    with db() as c:
+        row = c.execute("SELECT * FROM share_tokens WHERE token=?", (token,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "链接不存在")
+        if c.execute("SELECT 1 FROM share_tokens WHERE token=? AND expires_at > "
+                     "datetime('now','localtime')", (token,)).fetchone() is None:
+            return HTMLResponse(_share_msg("链接已过期", "这个分享链接的有效期是 7 天。"), 410)
+        if row["uses"] >= 1:
+            return HTMLResponse(_share_msg("链接已被打开过",
+                                           "一次性分享链接，第一次打开后就作废了。"), 410)
+        v = c.execute("SELECT title,description,duration,category FROM videos "
+                      "WHERE id=? AND hidden=0", (row["video_id"],)).fetchone()
+        c.execute("UPDATE share_tokens SET uses=uses+1 WHERE token=?", (token,))
+    if v is None:
+        raise HTTPException(404, "视频不存在")
+    title = v["title"] or "分享的视频"
+    desc = v["description"] or ""
+    dur = int(v["duration"] or 0)
+    return HTMLResponse(_share_html(token, title, desc, dur))
+
+
+def _share_msg(title, body):
+    return ("<!doctype html><meta charset=utf-8><title>%s</title>"
+            "<style>body{font:16px/1.6 -apple-system,'PingFang SC',sans-serif;"
+            "display:flex;align-items:center;justify-content:center;height:100vh;margin:0;"
+            "background:#f5f5f7;color:#1d1d1f}div{text-align:center}p{color:#86868b}</style>"
+            "<div><h2>%s</h2><p>%s</p></div>") % (title, title, body)
+
+
+def _share_html(token, title, desc, dur):
+    import html as _h
+    t, d = _h.escape(title), _h.escape(desc)
+    m = "%d:%02d" % (dur // 60, dur % 60)
+    return """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>%s · 小洛站</title>
+<style>
+:root{color-scheme:light}
+body{margin:0;font:16px/1.6 -apple-system,'PingFang SC','Helvetica Neue',sans-serif;
+ background:linear-gradient(160deg,#eef3ff,#f7f0ff 45%%,#eaf6ff);color:#1d1d1f;min-height:100vh}
+.wrap{max-width:820px;margin:0 auto;padding:20px}
+video{width:100%%;border-radius:18px;background:#000;box-shadow:0 18px 48px rgba(20,30,60,.18)}
+h1{font-size:21px;margin:18px 0 6px;letter-spacing:-.01em}
+.meta{color:#86868b;font-size:13px;margin-bottom:14px}
+.desc{color:#3a3a3c;white-space:pre-wrap;margin-bottom:26px}
+.badge{display:inline-block;padding:3px 10px;border-radius:999px;background:rgba(0,122,255,.1);
+ color:#007aff;font-size:12px;margin-right:8px}
+.foot{color:#a1a1a6;font-size:12px;text-align:center;padding:20px 0 40px}
+</style>
+<div class="wrap">
+  <video controls playsinline preload="metadata" poster="/api/s/%s/cover" src="/api/s/%s/video"></video>
+  <h1>%s</h1>
+  <div class="meta"><span class="badge">一次性链接</span>时长 %s · 小洛站</div>
+  <div class="desc">%s</div>
+  <div class="foot">该链接只能打开一次，7 天后自动失效</div>
+</div></html>""" % (t, token, token, t, m, d)
+
+
+def _share_token_ok(c, token):
+    return c.execute("SELECT 1 FROM share_tokens WHERE token=? AND uses>=1 AND "
+                     "expires_at > datetime('now','localtime')", (token,)).fetchone()
+
+
+@app.get("/api/s/{token}/video")
+def share_video_stream(request: Request, token: str):
+    with db() as c:
+        if _share_token_ok(c, token) is None:
+            raise HTTPException(403, "链接无效")
+        row = c.execute("SELECT v.path FROM share_tokens t JOIN videos v ON v.id=t.video_id "
+                        "WHERE t.token=?", (token,)).fetchone()
+    if not row:
+        raise HTTPException(404, "视频不存在")
+    p = VIDEOS / row["path"]
+    if not p.exists():
+        raise HTTPException(404, "视频文件丢失")
+    return _range_file(request, p, "video/mp4")
+
+
+@app.get("/api/s/{token}/cover")
+def share_video_cover(request: Request, token: str):
+    with db() as c:
+        if _share_token_ok(c, token) is None:
+            raise HTTPException(403, "链接无效")
+        row = c.execute("SELECT v.cover FROM share_tokens t JOIN videos v ON v.id=t.video_id "
+                        "WHERE t.token=?", (token,)).fetchone()
+    if not row or not row["cover"]:
+        raise HTTPException(404, "无封面")
+    p = COVERS / row["cover"]
+    if not p.exists():
+        raise HTTPException(404, "封面丢失")
+    return FileResponse(p, media_type="image/jpeg")
 
 
 @app.get("/api/video/{vid}/comments")
@@ -1211,6 +1539,8 @@ async def bot_send(request: Request, x_bot_token: str = Header("")):
         c.execute("INSERT INTO messages(room,user_id,body,file_id) VALUES(?,0,?,?)",
                   (room, text, fid))
         mid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        payload = _msg_row(c, mid)
+    sse_publish(room, payload)
     return {"ok": True, "id": mid, "file_id": fid}
 
 

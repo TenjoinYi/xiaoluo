@@ -55,6 +55,23 @@ MIGRATIONS = [
         "PRIMARY KEY(user_id, media_id))",
         "CREATE INDEX IF NOT EXISTS idx_follow_user ON media_follows(user_id)",
     ]),
+    (7, "剧集独立成表", [
+        """CREATE TABLE IF NOT EXISTS series(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               title TEXT NOT NULL,
+               category TEXT NOT NULL DEFAULT 'short',
+               created_at TEXT DEFAULT (datetime('now','localtime')),
+               UNIQUE(title, category)
+           )""",
+        """INSERT OR IGNORE INTO series(title, category)
+           SELECT DISTINCT series, category FROM videos
+           WHERE COALESCE(series,'') <> ''""",
+        """UPDATE videos SET series_id=(
+               SELECT s.id FROM series s
+               WHERE s.title=videos.series AND s.category=videos.category)
+           WHERE COALESCE(series,'') <> '' AND series_id IS NULL""",
+        "CREATE INDEX IF NOT EXISTS idx_videos_series ON videos(series_id)",
+    ]),
 ]
 
 
