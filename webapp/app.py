@@ -23,7 +23,7 @@ import bcrypt
 import uvicorn
 from fastapi import (Depends, FastAPI, File, Form, Header, HTTPException,
                      Request, Response, UploadFile)
-from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response,
                                StreamingResponse)
 
 BASE = Path("/root/xiaoluo/webapp")
@@ -324,6 +324,44 @@ def guard(request: Request):
 @app.get("/", response_class=HTMLResponse)
 def index():
     return FileResponse(BASE / "index.html", media_type="text/html")
+
+
+ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="24" fill="#0A84FF"/><text x="50" y="68" font-size="58" text-anchor="middle" fill="white" font-family="PingFang SC,Noto Sans CJK SC,Source Han Sans SC,sans-serif">洛</text></svg>'
+
+
+@app.get("/manifest.json")
+def pwa_manifest():
+    return JSONResponse({
+        "name": "小洛站",
+        "short_name": "小洛",
+        "description": "一个安静的私人空间",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#fbfbfd",
+        "theme_color": "#0a84ff",
+        "icons": [
+            {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+            {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable"},
+        ],
+    })
+
+
+@app.get("/icon.svg")
+def icon_svg():
+    return Response(ICON_SVG, media_type="image/svg+xml")
+
+
+@app.get("/favicon.ico")
+def favicon():
+    # 浏览器默认会来要这一个，直接把同一枚图标给它，省掉一次 404
+    return Response(ICON_SVG, media_type="image/svg+xml")
+
+
+@app.get("/robots.txt")
+def robots():
+    # 邀请制私人站，对所有爬虫关上大门
+    return PlainTextResponse("User-agent: *\nDisallow: /\n")
 
 
 @app.get("/welcome", response_class=HTMLResponse)

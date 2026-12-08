@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#fbfbfd">
 <title>小洛站</title>
+<link rel="manifest" href="/manifest.json">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Crect width=%27100%27 height=%27100%27 rx=%2724%27 fill=%27%230A84FF%27/%3E%3Ctext x=%2750%27 y=%2768%27 font-size=%2758%27 text-anchor=%27middle%27 fill=%27white%27%3E%E6%B4%9B%3C/text%3E%3C/svg%3E">
 
 <style>
@@ -505,7 +506,7 @@ pre.code{background:var(--surface);border:1px solid var(--line-soft);border-radi
     </aside>
 
     <section class="main">
-      <div class="top"><h2 id="roomName">大厅</h2><span class="pill" id="status">连接中</span></div>
+      <div class="top"><h2 id="roomName">大厅</h2><span class="pill" id="status" title="与服务器的连接状态">正在连接</span></div>
       <div class="msgs" id="msgs"></div>
       <div class="composer">
         <textarea id="input" placeholder="说点什么…" title="Enter 发送，Shift+Enter 换行"></textarea>
@@ -722,16 +723,23 @@ function selectRoom(id){
   document.getElementById('profile').style.display='none';
   document.querySelector('.main').style.display='flex';
   document.getElementById('roomName').textContent=rooms.find(r=>r.id===id)?.name||id;
-  renderRooms(); poll();
-  clearInterval(timer); timer=setInterval(poll,2000);
+  renderRooms(); pollLoop();
 }
+
+// 前台 2s 轮询，切到后台降到 15s——别让后台标签页白烧请求
+function pollLoop(){
+  poll();
+  clearInterval(timer);
+  timer=setInterval(poll, document.hidden?15000:2000);
+}
+document.addEventListener('visibilitychange',function(){ if(timer) pollLoop(); });
 
 async function poll(){
   if(polling) return;
   polling=true;
   try{
     const list=await api(`/api/messages?room=${room}&since=${lastId}`);
-    document.getElementById('status').textContent='在线';
+    document.getElementById('status').textContent='已连接';
     if(list.length){
       const box=document.getElementById('msgs');
       const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<80;
@@ -739,6 +747,7 @@ async function poll(){
         lastId=Math.max(lastId,m.id);
         if(renderedIds.has(m.id)) return;   // 同一条只渲染一次
         renderedIds.add(m.id);
+        if(renderedIds.size>2000) renderedIds.forEach(x=>{ if(x<lastId-500) renderedIds.delete(x); });
         const d=document.createElement('div');
         d.className='msg'+(m.user_id===null||m.user_id===0?' sys':'')+(me&&m.user_id===me.id?' mine':'');
         const who=m.user_id===0||m.user_id===null?'小洛':(m.username||'?');
@@ -753,7 +762,7 @@ async function poll(){
       });
       if(atBottom) box.scrollTop=box.scrollHeight;
     }
-  }catch(e){ document.getElementById('status').textContent='离线'; }
+  }catch(e){ document.getElementById('status').textContent='连接中断'; }
   finally{ polling=false; }
 }
 
@@ -1308,15 +1317,15 @@ async function showAdmin(){
       <td>${u.disabled?'<span class="badge off">已停用</span>':'正常'}</td>
       <td>${u.created_at}</td>
       <td>${u.is_admin?'':`<button class="btn ghost" onclick="editPerms(${u.id})">权限</button>
-        <button class="btn ghost" onclick="purgeUser(${u.id},'${esc(u.username)}')">清号</button>
+        <button class="btn ghost" onclick="purgeUser(${u.id},this.dataset.n)" data-n="${esc(u.username)}">清号</button>
         <button class="btn ghost" onclick="toggleUser(${u.id})">${u.disabled?'启用':'停用'}</button>`}</td>
     </tr>`).join('')}</table>
     <h2>小洛接口</h2>
     <p class="hint">用下面这条命令，小洛就能往这个站发消息或文件。</p>
-    <pre class="code">TOKEN=$(cat /root/xiaoluo/webapp/data/bot_token.txt)
+    <pre class="code">TOKEN=$(cat &lt;项目目录&gt;/webapp/data/bot_token.txt)
 curl -X POST http://127.0.0.1:8100/api/bot/send \\
   -H "X-Bot-Token: $TOKEN" -H "Content-Type: application/json" \\
-  -d '{"room":"xiaoluo","text":"在吗","file_path":"/root/backups/x.tar.gz"}'</pre>`;
+  -d '{"room":"xiaoluo","text":"在吗","file_path":"&lt;文件绝对路径&gt;/file.tar.gz"}'</pre>`;
 }
 
 let adminUsers=[];
