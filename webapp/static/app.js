@@ -367,7 +367,7 @@ async function openMedia(id){
   let lineTabs='';
   if(lines.length>1){
     lineTabs='<div class="muted" style="font-size:13px;margin-top:12px">线路</div><div class="epwrap">'+
-      lines.map((ln,i)=>'<button class="ep mline" data-a="pickLine" data-v="'+i+'">'+esc(ln.name)+'</button>').join('')+
+      lines.map((ln,i)=>'<button class="ep mline" data-a="pickLine" data-v="'+i+'">'+esc(ln.name)+(ln.from?(' · '+esc(ln.from)):'')+'</button>').join('')+
       '</div>';
   }
   dlg.innerHTML=
