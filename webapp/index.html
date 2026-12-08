@@ -61,9 +61,39 @@ select{cursor:pointer;background-image:url("data:image/svg+xml;utf8,<svg xmlns='
 .ava.sm{width:26px;height:26px;font-size:11px}
 .ava.lg{width:76px;height:76px;font-size:26px}
 
+/* ---------- 动态背景（极光） ---------- */
+html{background:#fff}
+body{background:transparent}
+.aurora{position:fixed;inset:-2%;z-index:0;overflow:hidden;pointer-events:none;
+  transform:translate3d(calc(var(--px,0) * 16px),calc(var(--py,0) * 16px),0);
+  transition:transform .25s linear;
+  background:linear-gradient(180deg,#f3f7fe 0%,#fafcff 46%,#fff 100%)}
+.aurora i{position:absolute;border-radius:50%;display:block;will-change:transform}
+.aurora i:nth-child(1){width:78vmax;height:78vmax;left:-24vmax;top:-30vmax;
+  background:radial-gradient(circle,rgba(122,166,255,.62) 0%,rgba(122,166,255,.2) 42%,rgba(122,166,255,0) 66%);
+  animation:drift1 56s ease-in-out infinite alternate}
+.aurora i:nth-child(2){width:64vmax;height:64vmax;right:-20vmax;top:-16vmax;
+  background:radial-gradient(circle,rgba(186,158,255,.48) 0%,rgba(186,158,255,.16) 42%,rgba(186,158,255,0) 66%);
+  animation:drift2 70s ease-in-out infinite alternate}
+.aurora i:nth-child(3){width:72vmax;height:72vmax;left:12vmax;bottom:-40vmax;
+  background:radial-gradient(circle,rgba(150,226,255,.54) 0%,rgba(150,226,255,.18) 42%,rgba(150,226,255,0) 66%);
+  animation:drift3 82s ease-in-out infinite alternate}
+.aurora i:nth-child(4){width:42vmax;height:42vmax;right:4vmax;bottom:-14vmax;
+  background:radial-gradient(circle,rgba(255,206,186,.4) 0%,rgba(255,206,186,.14) 42%,rgba(255,206,186,0) 66%);
+  animation:drift4 50s ease-in-out infinite alternate}
+@keyframes drift1{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(7vmax,5vmax,0) scale(1.14)}}
+@keyframes drift2{from{transform:translate3d(0,0,0) scale(1.05)}to{transform:translate3d(-6vmax,7vmax,0) scale(1)}}
+@keyframes drift3{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(9vmax,-6vmax,0) scale(1.12)}}
+@keyframes drift4{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(-5vmax,-5vmax,0) scale(1.18)}}
+@media (max-width:640px){
+  .aurora i:nth-child(1){opacity:.85} .aurora i:nth-child(2){opacity:.8}
+  .aurora i:nth-child(3){opacity:.9} .aurora i:nth-child(4){opacity:.75}
+}
+@media (prefers-reduced-motion:reduce){.aurora i{animation:none}}
+
 /* ---------- 登录 ---------- */
 #auth{min-height:100%;display:flex;align-items:center;justify-content:center;padding:40px 20px;
-  background:radial-gradient(1200px 720px at 50% -12%,#d9e6ff 0%,#eef3fb 42%,#ffffff 100%)}
+  position:relative;z-index:1;background:transparent}
 .card{width:min(420px,100%);background:rgba(255,255,255,.82);
   -webkit-backdrop-filter:saturate(180%) blur(24px);backdrop-filter:saturate(180%) blur(24px);
   border:1px solid var(--line-soft);border-radius:var(--r-xl);padding:38px 34px 32px;
@@ -99,7 +129,9 @@ select{cursor:pointer;background-image:url("data:image/svg+xml;utf8,<svg xmlns='
 
 /* ---------- 主布局 ---------- */
 .shell{flex:1;display:flex;min-height:0;overflow:hidden}
-.sidebar{width:224px;flex:none;background:var(--surface2);border-right:1px solid var(--line-soft);
+.sidebar{width:224px;flex:none;background:rgba(251,251,253,.5);
+  -webkit-backdrop-filter:saturate(180%) blur(22px);backdrop-filter:saturate(180%) blur(22px);
+  border-right:1px solid var(--line-soft);
   display:flex;flex-direction:column}
 .side-head{padding:18px 16px 12px}
 .me-row{display:flex;gap:10px;align-items:center}
@@ -116,7 +148,8 @@ select{cursor:pointer;background-image:url("data:image/svg+xml;utf8,<svg xmlns='
 .side-foot .btn:hover{background:rgba(0,0,0,.05);color:var(--text)}
 .side-foot .btn.admin{color:var(--accent)}
 
-.main{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0;background:#fff}
+.main{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0;
+  background:rgba(255,255,255,.58)}
 .top{flex:none;display:flex;align-items:center;justify-content:space-between;
   padding:14px 24px;border-bottom:1px solid var(--line-soft)}
 .top h2{font-size:19px;font-weight:600;letter-spacing:-.015em}
@@ -324,6 +357,7 @@ pre.code{background:var(--surface);border:1px solid var(--line-soft);border-radi
 </style>
 </head>
 <body>
+<div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
 
 <!-- ============ 登录 / 注册 ============ -->
 <div id="auth">
@@ -356,7 +390,7 @@ pre.code{background:var(--surface);border:1px solid var(--line-soft);border-radi
 </div>
 
 <!-- ============ 应用 ============ -->
-<div id="app">
+<div id="app" style="position:relative;z-index:1">
   <header class="nav">
     <div class="brand">小洛站<em>Xiaoluo Station</em></div>
     <div class="nav-right">
@@ -1194,6 +1228,28 @@ function openResult(i){
 
 boot();
 
+
+/* 背景视差：只在有鼠标且不要求减少动效的设备上跑，手机不动 */
+(function(){
+  var el=document.querySelector('.aurora');
+  if(!el) return;
+  var fine=window.matchMedia('(hover:hover) and (pointer:fine)').matches;
+  var calm=window.matchMedia('(prefers-reduced-motion:reduce)').matches;
+  if(!fine||calm) return;
+  var tx=0,ty=0,cx=0,cy=0,raf=0;
+  function loop(){
+    cx+=(tx-cx)*0.07; cy+=(ty-cy)*0.07;
+    el.style.setProperty('--px',cx.toFixed(3));
+    el.style.setProperty('--py',cy.toFixed(3));
+    raf=(Math.abs(tx-cx)>0.002||Math.abs(ty-cy)>0.002)?requestAnimationFrame(loop):0;
+  }
+  function kick(){ if(!raf) raf=requestAnimationFrame(loop); }
+  window.addEventListener('pointermove',function(e){
+    tx=e.clientX/window.innerWidth-0.5;
+    ty=e.clientY/window.innerHeight-0.5;
+    kick();
+  },{passive:true});
+})();
 </script>
 
 <!-- ============ 全局搜索 ============ -->
