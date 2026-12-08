@@ -17,6 +17,8 @@ import queue
 import sqlite3
 import subprocess
 import threading
+import urllib.parse
+import urllib.request
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -363,6 +365,15 @@ def app_js():
                         headers={"Cache-Control": "no-cache"})
 
 
+@app.get("/vendor/{name}")
+def vendor_js(name: str):
+    f = BASE / "static" / "vendor" / os.path.basename(name)
+    if not f.exists():
+        raise HTTPException(404, "not found")
+    return FileResponse(f, media_type="application/javascript",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
 @app.get("/manifest.json")
 def pwa_manifest():
     return JSONResponse({
@@ -410,7 +421,7 @@ def welcome():
 # 安全响应头 + 登录限速 + 文件可见性白名单。
 CSP = ("default-src 'self'; img-src 'self' data: blob:; "
        "media-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
-       "script-src 'self'; connect-src 'self'; "
+       "script-src 'self'; connect-src 'self'; worker-src 'self' blob:; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 LOGIN_WINDOW = 600        # 10 分钟窗口
@@ -1804,9 +1815,78 @@ _MEDIA_MOCK = [
 _CAT_NAME = dict(_MEDIA_CATS)
 
 
+MEDIA_KIND = {"movie": "movie", "tv": "series", "anime": "anime",
+              "variety": "variety", "short": "short_drama", "doc": "doc"}
+
+_MEDIA_CACHE = {}
+
+
+def _media_api(path, timeout=12):
+    """请求影音库（本机反代）。30 秒内存缓存，避免一刷新就打一堆请求。"""
+    now = time.time()
+    hit = _MEDIA_CACHE.get(path)
+    if hit and now - hit[0] < 30:
+        return hit[1]
+    req = urllib.request.Request(MEDIA_API_BASE.rstrip("/") + path,
+                                 headers={"User-Agent": "xiaoluo-web/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    _MEDIA_CACHE[path] = (now, data)
+    if len(_MEDIA_CACHE) > 200:
+        _MEDIA_CACHE.clear()
+    return data
+
+
+def _media_map(it, cat):
+    pic = it.get("pic") or ""
+    return {
+        "id": it.get("key") or "",
+        "cat": cat,
+        "title": it.get("title") or "未命名",
+        "year": it.get("year") or "",
+        "tag": it.get("remarks") or "",
+        "rating": float(it.get("score") or 0) or 0,
+        "desc": it.get("intro") or "",
+        "poster": ("/api/media/img?u=" + urllib.parse.quote(pic, safe="")) if pic else "",
+        "source": it.get("sourceName") or it.get("sourceId") or "",
+        "episodes": 0,
+    }
+
+
 def _media_all():
-    """adapter 落点：接真机后这里换成 requests.get(MEDIA_API_BASE + '/api/list', ...)"""
-    return _MEDIA_MOCK
+    if not MEDIA_API_BASE:
+        return _MEDIA_MOCK
+    out, lock = [], threading.Lock()
+
+    def pull(cat):
+        kind = MEDIA_KIND.get(cat)
+        if not kind:
+            return
+        try:
+            d = _media_api("/v1/browse/catalog?kind=%s&page=1" % kind, timeout=15)
+        except Exception:
+            return
+        rows = [_media_map(it, cat) for it in (d.get("items") or [])]
+        with lock:
+            out.extend(rows)
+
+    ths = [threading.Thread(target=pull, args=(c,)) for c in MEDIA_KIND]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join(timeout=20)
+    return out or _MEDIA_MOCK
+
+
+def _dedupe_items(items):
+    seen, out = set(), []
+    for it in items:
+        key = ((it.get("title") or "").strip().replace(" ", ""), str(it.get("year") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(it)
+    return out
 
 
 def media_page(cat="", q="", page=1, size=24):
@@ -1817,6 +1897,7 @@ def media_page(cat="", q="", page=1, size=24):
     elif cat:
         items = [i for i in items if i["cat"] == cat]
     items.sort(key=lambda i: (i.get("rating") or 0), reverse=True)
+    items = _dedupe_items(items)
     total = len(items)
     start = max(0, (page - 1) * size)
     out = []
@@ -1826,7 +1907,88 @@ def media_page(cat="", q="", page=1, size=24):
 
 
 def media_get(mid):
+    if MEDIA_API_BASE:
+        try:
+            d = _media_api("/v1/catalog/" + urllib.parse.quote(mid, safe=""), timeout=15)
+        except Exception:
+            d = None
+        if d and d.get("item"):
+            it = dict(d["item"])
+            cat = next((c for c, k in MEDIA_KIND.items()
+                        if k == (it.get("kind") or "")), "movie")
+            out = _media_map(it, cat)
+            out["desc"] = d.get("intro") or ""
+            lines = []
+            for i, ln in enumerate(d.get("lines") or []):
+                lines.append({
+                    "index": i,
+                    "name": ln.get("sourceName") or ln.get("from") or ("线路 %d" % (i + 1)),
+                    "from": ln.get("from") or "",
+                    "episodes": ln.get("episodes") or [],
+                })
+            out["lines"] = lines
+            if lines:
+                out["episodes"] = len(lines[0]["episodes"]) or 1
+            return out
     return next((i for i in _media_all() if i["id"] == mid), None)
+
+
+@app.get("/api/media/play/{mid:path}")
+def media_play(request: Request, mid: str, line: int = 0, ep: int = 0):
+    need_user(request)
+    if not MEDIA_API_BASE:
+        raise HTTPException(501, "影音库还没接上")
+    try:
+        d = _media_api("/v1/playback/%s?line=%d&ep=%d" %
+                       (urllib.parse.quote(mid, safe=":%"), line, ep), timeout=25)
+    except Exception as e:
+        raise HTTPException(502, "影音库解析失败：%s" % e)
+    if not d.get("proxy"):
+        raise HTTPException(502, "影音库没给播放地址")
+    proxied = (d.get("proxy") or "").replace("/api/hls?", "/api/media/hls?")
+    return {"url": proxied, "raw": d.get("raw") or "", "line": line, "ep": ep,
+            "episode": d.get("episode") or "", "total": d.get("total") or 0}
+
+
+@app.get("/api/media/hls")
+def media_hls(request: Request, u: str = "", r: str = ""):
+    need_user(request)
+    if not MEDIA_API_BASE or not u:
+        raise HTTPException(400, "缺少参数")
+    q = "u=" + urllib.parse.quote(u, safe="") + ("&r=" + urllib.parse.quote(r, safe="") if r else "")
+    url = MEDIA_API_BASE.rstrip("/") + "/api/hls?" + q
+    req = urllib.request.Request(url, headers={"User-Agent": "xiaoluo-web/1.0"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=30)
+        body = resp.read()
+        ctype = resp.headers.get("Content-Type", "application/octet-stream")
+    except Exception as e:
+        raise HTTPException(502, "上游拉流失败：%s" % e)
+    if "mpegurl" in ctype or body[:7] == b"#EXTM3U":
+        text = body.decode("utf-8", "replace")
+        text = text.replace("/api/hls?", "/api/media/hls?")
+        text = text.replace("/api/img?", "/api/media/img?")
+        return Response(text, media_type="application/vnd.apple.mpegurl",
+                        headers={"Cache-Control": "no-store"})
+    return Response(body, media_type=ctype,
+                    headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/api/media/img")
+def media_img(request: Request, u: str = ""):
+    need_user(request)
+    if not MEDIA_API_BASE or not u:
+        raise HTTPException(400, "缺少参数")
+    url = MEDIA_API_BASE.rstrip("/") + "/api/img?u=" + urllib.parse.quote(u, safe="")
+    req = urllib.request.Request(url, headers={"User-Agent": "xiaoluo-web/1.0"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=20)
+        body = resp.read()
+        ctype = resp.headers.get("Content-Type", "image/jpeg")
+    except Exception:
+        raise HTTPException(502, "封面拉取失败")
+    return Response(body, media_type=ctype,
+                    headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/api/media/categories")

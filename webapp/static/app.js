@@ -356,9 +356,20 @@ async function openMedia(id){
   let it=null;
   try{ it=await api('/api/media/detail/'+encodeURIComponent(id)); }catch(e){}
   if(!it){ dlg.innerHTML='<div class="mempty">片目不存在</div>'; return; }
-  const eps=Math.max(1,Math.min(it.episodes||1,60));
+  const lines=it.lines||[];
+  const realEps=(lines[0]&&lines[0].episodes)||[];
+  const eps=realEps.length?realEps.length:Math.max(1,Math.min(it.episodes||1,60));
   let chips='';
-  for(let i=1;i<=eps;i++) chips+='<button class="ep" data-ep="'+i+'">第 '+i+' 集</button>';
+  for(let i=0;i<eps;i++){
+    const nm=realEps.length?esc(realEps[i].name||('第 '+(i+1)+' 集')):('第 '+(i+1)+' 集');
+    chips+='<button class="ep" data-a="playMedia" data-v="'+esc(it.id)+'|0|'+i+'">'+nm+'</button>';
+  }
+  let lineTabs='';
+  if(lines.length>1){
+    lineTabs='<div class="muted" style="font-size:13px;margin-top:12px">线路</div><div class="epwrap">'+
+      lines.map((ln,i)=>'<button class="ep mline" data-a="pickLine" data-v="'+i+'">'+esc(ln.name)+'</button>').join('')+
+      '</div>';
+  }
   dlg.innerHTML=
     '<button class="mclose" data-a="closeMedia">✕</button>'+
     '<div class="mhead">'+
@@ -379,7 +390,7 @@ async function openMedia(id){
     '</div>'+
     '<p class="mdesc">'+esc(it.desc||'暂无简介')+'</p>'+
     '<div class="meps"><div class="muted" style="font-size:13px">选集</div>'+
-      '<div class="epwrap">'+chips+'</div></div>';
+      '<div class="epwrap">'+chips+'</div>'+lineTabs+'</div>';
 
   const fb=dlg.querySelector('#mFollowBtn');
   fb.onclick=async()=>{
@@ -392,13 +403,7 @@ async function openMedia(id){
       mediaTip(j.following?'已加入追剧，更新了小洛会提醒你':'已取消追剧');
     }catch(e){ mediaTip('操作失败：'+e.message); }
   };
-  dlg.querySelectorAll('.ep').forEach(x=>{
-    x.onclick=()=>{
-      dlg.querySelectorAll('.ep').forEach(y=>y.classList.remove('on'));
-      x.classList.add('on');
-      mediaTip('第 '+x.dataset.ep+' 集：播放源还没接上，等影音库部署好就能直接看');
-    };
-  });
+
 }
 
 function closeMedia(){ document.getElementById('mediaSheet').classList.remove('on'); }
@@ -410,6 +415,93 @@ function mediaTip(msg){
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('on'),2600);
 }
 
+
+/* ---------------- 片库播放器 ---------------- */
+let _mhls = null;
+
+function ensureHls(){
+  if(window.Hls) return Promise.resolve(window.Hls);
+  if(window._hlsP) return window._hlsP;
+  window._hlsP = new Promise((ok, fail) => {
+    const s = document.createElement('script');
+    s.src = '/vendor/hls.min.js?v=1';
+    s.onload = () => ok(window.Hls);
+    s.onerror = () => fail(new Error('hls.js 加载失败'));
+    document.head.appendChild(s);
+  });
+  return window._hlsP;
+}
+
+function mplayerEl(){
+  let box = document.getElementById('mplayer');
+  if(box) return box;
+  box = document.createElement('div');
+  box.id = 'mplayer';
+  box.innerHTML =
+    '<div class="mpv-wrap">' +
+      '<button class="mpv-close" data-a="closePlayer">✕</button>' +
+      '<video id="mpv" controls playsinline webkit-playsinline></video>' +
+      '<div class="mpv-bar"><span id="mpvTitle">正在解析…</span>' +
+        '<span class="mpv-eps">' +
+          '<button class="mpv-btn" id="mpvPrev" data-a="playAdj" data-v="-1">上一集</button>' +
+          '<button class="mpv-btn" id="mpvNext" data-a="playAdj" data-v="1">下一集</button>' +
+        '</span>' +
+      '</div>' +
+    '</div>';
+  document.body.appendChild(box);
+  return box;
+}
+
+function closePlayer(){
+  const box = document.getElementById('mplayer');
+  const v = document.getElementById('mpv');
+  if(v){ v.pause(); v.removeAttribute('src'); v.load(); }
+  if(_mhls){ try{ _mhls.destroy(); }catch(e){} _mhls = null; }
+  if(box) box.classList.remove('on');
+}
+
+let _mpPlay = { id:'', line:0, ep:0, total:0 };
+
+async function playMedia(id, line, ep){
+  const box = mplayerEl();
+  const v = document.getElementById('mpv');
+  const tip = document.getElementById('mpvTitle');
+  box.classList.add('on');
+  tip.textContent = '正在解析播放地址…';
+  let r;
+  try{
+    r = await api('/api/media/play/' + encodeURIComponent(id) + '?line=' + (line|0) + '&ep=' + (ep|0));
+  }catch(e){
+    tip.textContent = '解析失败：' + e.message;
+    return;
+  }
+  _mpPlay = { id, line:r.line|0, ep:r.ep|0, total:r.total|0 };
+  tip.textContent = (r.episode ? ('第 ' + (r.ep + 1) + ' 集 · ' + r.episode) : '播放中');
+  const url = r.url;
+  try{
+    if(v.canPlayType('application/vnd.apple.mpegurl') && !window.MediaSource){
+      v.src = url;                       // Safari 原生 HLS
+    }else{
+      const Hls = await ensureHls();
+      if(_mhls){ try{ _mhls.destroy(); }catch(e){} }
+      _mhls = new Hls({ maxBufferLength: 30 });
+      _mhls.loadSource(url);
+      _mhls.attachMedia(v);
+      _mhls.on(Hls.Events.ERROR, (ev, data) => {
+        if(data && data.fatal){ tip.textContent = '播放出错：' + (data.details || data.type); }
+      });
+    }
+    v.play().catch(()=>{});
+  }catch(e){
+    tip.textContent = '播放器初始化失败：' + e.message;
+  }
+}
+
+function playAdj(dir){
+  const next = _mpPlay.ep + dir;
+  if(next < 0 || next > _mpPlay.total - 1) return;
+  playMedia(_mpPlay.id, _mpPlay.line, next);
+}
 
 /* ---------------- 视频流 ---------------- */
 async function showFeed(){
@@ -926,6 +1018,15 @@ boot();
 
 /* ---------------- CSP：事件委托 ---------------- */
 const ACT = {
+  playMedia: (el) => { const [id, line, ep] = (el.dataset.v || '').split('|'); playMedia(id, +line, +ep); },
+  closePlayer: () => closePlayer(),
+  playAdj: (el) => playAdj(+el.dataset.v || 0),
+  pickLine: (el) => {
+    const i = +el.dataset.v || 0;
+    const cur = document.querySelector('#mdlg [data-a="closeMedia"]');
+    const id = (document.querySelector('#mFollowBtn') || {}).dataset?.mid;
+    if(id) playMedia(id, i, 0);
+  },
   doLogout:()=>doLogout(), backToChat:()=>backToChat(),
   toggleMenu:(el,v,e)=>toggleMenu(e),
   showPw:(el)=>showPw(), showProfile:(el)=>showProfile(), showAdmin:(el)=>showAdmin(),
