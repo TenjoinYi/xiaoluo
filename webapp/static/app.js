@@ -332,6 +332,15 @@ function mediaHue(it){
   return Math.round((h*137.508)%360);
 }
 
+function mediaImgFail(img){
+  const raw = img.getAttribute('data-raw');
+  if(raw && img.src.indexOf(raw) < 0){
+    img.src = raw;                    // 代理失败，直接找源站
+    return;
+  }
+  img.style.display = 'none';         // 都不行就露出首字占位
+}
+
 function mediaCard(it){
   const d=document.createElement('div');
   d.className='mcard';
@@ -339,7 +348,7 @@ function mediaCard(it){
   const hue=mediaHue(it);
   d.innerHTML=
     '<div class="mposter" style="background:linear-gradient(155deg,hsl('+hue+' 76% 90%),hsl('+((hue+38)%360)+' 62% 80%))">'+
-      (it.poster?'<img src="'+esc(it.poster)+'" alt="" loading="lazy">':'')+
+      (it.poster?'<img src="'+esc(it.poster)+'" alt="" loading="lazy" data-raw="'+esc(it.posterRaw||'')+'" onerror="mediaImgFail(this)">':'')+
       '<span class="mph">'+ph+'</span>'+
       (it.tag?'<span class="mbadge">'+esc(it.tag)+'</span>':'')+
     '</div>'+
@@ -374,7 +383,7 @@ async function openMedia(id){
     '<button class="mclose" data-a="closeMedia">✕</button>'+
     '<div class="mhead">'+
       '<div class="mposter big" style="background:linear-gradient(155deg,hsl('+mediaHue(it)+' 76% 90%),hsl('+((mediaHue(it)+38)%360)+' 62% 80%))">'+
-        (it.poster?'<img src="'+esc(it.poster)+'" alt="">':'')+
+        (it.poster?'<img src="'+esc(it.poster)+'" alt="" data-raw="'+esc(it.posterRaw||'')+'" onerror="mediaImgFail(this)">':'')+
         '<span class="mph">'+esc((it.title||'?').slice(0,1))+'</span>'+
       '</div>'+
       '<div class="minfo">'+
@@ -477,21 +486,37 @@ async function playMedia(id, line, ep){
   }
   _mpPlay = { id, line:r.line|0, ep:r.ep|0, total:r.total|0 };
   tip.textContent = (r.episode ? ('第 ' + (r.ep + 1) + ' 集 · ' + r.episode) : '播放中');
-  const url = r.url;
-  try{
+  const sources = [];
+  if(r.direct) sources.push(r.direct);   // 先直连 CDN
+  if(r.url) sources.push(r.url);         // 失败再走服务器代理
+  let idx = 0;
+
+  const mount = async (src) => {
+    if(_mhls){ try{ _mhls.destroy(); }catch(e){} _mhls = null; }
     if(v.canPlayType('application/vnd.apple.mpegurl') && !window.MediaSource){
-      v.src = url;                       // Safari 原生 HLS
-    }else{
-      const Hls = await ensureHls();
-      if(_mhls){ try{ _mhls.destroy(); }catch(e){} }
-      _mhls = new Hls({ maxBufferLength: 30 });
-      _mhls.loadSource(url);
-      _mhls.attachMedia(v);
-      _mhls.on(Hls.Events.ERROR, (ev, data) => {
-        if(data && data.fatal){ tip.textContent = '播放出错：' + (data.details || data.type); }
-      });
+      v.src = src;                       // Safari 原生 HLS
+      v.play().catch(()=>{});
+      return;
     }
+    const Hls = await ensureHls();
+    _mhls = new Hls({ maxBufferLength: 30 });
+    _mhls.loadSource(src);
+    _mhls.attachMedia(v);
+    _mhls.on(Hls.Events.ERROR, (ev, data) => {
+      if(!data || !data.fatal) return;
+      if(idx < sources.length - 1){
+        idx += 1;
+        tip.textContent = '线路切换中…';
+        mount(sources[idx]).catch(()=>{});
+      }else{
+        tip.textContent = '播放出错：' + (data.details || data.type);
+      }
+    });
     v.play().catch(()=>{});
+  };
+
+  try{
+    await mount(sources[0]);
   }catch(e){
     tip.textContent = '播放器初始化失败：' + e.message;
   }

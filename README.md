@@ -73,6 +73,10 @@ VAD 情绪状态持久化 + 自动衰减 + 情绪感染。逻辑完整。
 - 全文搜索：SQLite FTS5（`trigram` 分词）+ 字段加权（标题 > 剧名 > 简介），中英文同义词扩展，<3 字自动回退 LIKE
 - `migrations.py`：带版本号的 schema 迁移，幂等 DDL，`status / up` 两个命令
 - 启动：`XIAOLUO_ADMIN_PW=你的密码 python3 -m uvicorn app:app --port 8100`
+- 片库（影视聚合）：接外部聚合服务（环境变量 `MEDIA_API_BASE`，本机跑在 `127.0.0.1:9200`），按「电影 / 电视剧 / 动漫 / 综艺 / 短剧 / 纪录片」浏览、搜索、看详情分集
+  - 播放**优先直连源站 CDN**（省服务器带宽），失败自动回退到 `/api/media/hls` 服务器代理
+  - 为此 CSP 放开 `media-src / connect-src / img-src https:`，其余仍收紧到 `'self'`
+  - 封面三级兜底：服务器代理 → 302 回源站 → 首字占位
 
 ### 策略回归测试 (`eval/`)
 

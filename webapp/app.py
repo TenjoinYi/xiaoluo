@@ -28,7 +28,7 @@ import bcrypt
 import uvicorn
 from fastapi import (Depends, FastAPI, File, Form, Header, HTTPException,
                      Request, Response, UploadFile)
-from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response,
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response,
                                StreamingResponse)
 
 BASE = Path("/root/xiaoluo/webapp")
@@ -419,9 +419,9 @@ def welcome():
 
 # ---------------------------------------------------------------- 安全
 # 安全响应头 + 登录限速 + 文件可见性白名单。
-CSP = ("default-src 'self'; img-src 'self' data: blob:; "
-       "media-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
-       "script-src 'self'; connect-src 'self'; worker-src 'self' blob:; "
+CSP = ("default-src 'self'; img-src 'self' data: blob: https:; "
+       "media-src 'self' blob: https:; style-src 'self' 'unsafe-inline'; "
+       "script-src 'self'; connect-src 'self' https:; worker-src 'self' blob:; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 LOGIN_WINDOW = 600        # 10 分钟窗口
@@ -1848,6 +1848,7 @@ def _media_map(it, cat):
         "rating": float(it.get("score") or 0) or 0,
         "desc": it.get("intro") or "",
         "poster": ("/api/media/img?u=" + urllib.parse.quote(pic, safe="")) if pic else "",
+        "posterRaw": pic,
         "source": it.get("sourceName") or it.get("sourceId") or "",
         "episodes": 0,
     }
@@ -1946,7 +1947,11 @@ def media_play(request: Request, mid: str, line: int = 0, ep: int = 0):
     if not d.get("proxy"):
         raise HTTPException(502, "影音库没给播放地址")
     proxied = (d.get("proxy") or "").replace("/api/hls?", "/api/media/hls?")
-    return {"url": proxied, "raw": d.get("raw") or "", "line": line, "ep": ep,
+    direct = d.get("raw") or ""
+    if direct and not direct.lower().split("?")[0].endswith((".m3u8", ".mp4")):
+        direct = direct.rstrip("/") + "/index.m3u8"
+    return {"url": proxied, "direct": direct, "raw": d.get("raw") or "",
+            "line": line, "ep": ep,
             "episode": d.get("episode") or "", "total": d.get("total") or 0}
 
 
@@ -1986,7 +1991,9 @@ def media_img(request: Request, u: str = ""):
         body = resp.read()
         ctype = resp.headers.get("Content-Type", "image/jpeg")
     except Exception:
-        raise HTTPException(502, "封面拉取失败")
+        return RedirectResponse(u, status_code=302)
+    if "svg" in ctype and len(body) < 4096:
+        return RedirectResponse(u, status_code=302)
     return Response(body, media_type=ctype,
                     headers={"Cache-Control": "public, max-age=86400"})
 
