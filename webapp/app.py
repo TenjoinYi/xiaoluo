@@ -1838,7 +1838,10 @@ def media_categories(request: Request):
 @app.get("/api/media/list")
 def media_list_api(request: Request, cat: str = "", q: str = "", page: int = 1, size: int = 24):
     need_user(request)
-    items, total = media_page(cat=cat.strip(), q=q.strip(), page=page, size=min(size, 60))
+    cat = cat.strip()
+    if cat == "all":          # 前端默认「全部」= 不筛选
+        cat = ""
+    items, total = media_page(cat=cat, q=q.strip(), page=page, size=min(size, 60))
     return {"items": items, "total": total, "page": page, "has_more": page * size < total}
 
 
